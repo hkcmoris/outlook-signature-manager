@@ -1,3 +1,465 @@
+import { useCallback, useEffect, useState } from 'react';
+import { PILOT_EMAIL, type Dashboard } from '@outlook-signature-manager/shared';
+import { AccountList, History, Preview } from './Accounts.js';
+import { assignmentBlock, CampaignBanner, CampaignManager } from './Campaign.js';
+import { SignatureForm } from './SignatureForm.js';
+import { Dialog, Icon, prague, sources, Status } from './ui.js';
+
+const titles = {
+    import: 'Importovat podpis',
+    edit: 'Upravit podpis',
+    history: 'Historie verzí',
+    verify: 'Ověřit podpis',
+    campaign: 'Kampaň PF 2027',
+    resolve: 'Vyřešit konflikt',
+};
+
+type Modal = keyof typeof titles;
+
+async function request(path: string, body?: object): Promise<Dashboard> {
+    const response = await fetch('/api/v1/' + path, {
+        method: body ? 'POST' : 'GET',
+        headers: { 'X-Signature-Admin': '1', 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        cache: 'no-store',
+        signal: AbortSignal.timeout(15000),
+    });
+    if (!response.ok) {
+        const problem = (await response.json()) as { error?: { message?: string } };
+        throw new Error(problem.error?.message ?? 'Požadavek selhal (' + response.status + ').');
+    }
+    return (await response.json()) as Dashboard;
+}
+
 export function App() {
-    return <h1 className="text-3xl font-bold underline">Hello from client</h1>;
+    const [data, setData] = useState<Dashboard>();
+    const [email, setEmail] = useState('');
+    const [versionId, setVersionId] = useState('');
+    const [modal, setModal] = useState<Modal>();
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    const [notice, setNotice] = useState('');
+
+    const load = useCallback(async () => {
+        setBusy(true);
+        setError('');
+        setNotice('');
+        try {
+            const result = await request('dashboard');
+            setData(result);
+            setEmail((previous) => previous || result.accounts[0].email);
+            setVersionId('');
+        } catch {
+            setError(
+                'Nepodařilo se načíst podpisy. Zkontrolujte připojení k místní službě a obnovte přehled.',
+            );
+        } finally {
+            setBusy(false);
+        }
+    }, []);
+
+    useEffect(() => {
+        void load();
+    }, [load]);
+    useEffect(() => {
+        if (!notice) return;
+        const timer = setTimeout(() => setNotice(''), 4000);
+        return () => clearTimeout(timer);
+    }, [notice]);
+
+    // Re-fetch once at the campaign boundary. Keep open forms pinned to their original revision.
+    const campaign = data?.campaign;
+    useEffect(() => {
+        if (!campaign?.active || modal || busy) return;
+        const delay = Date.parse(campaign.endsAt) - Date.now();
+        const timer = setTimeout(
+            () => void load(),
+            Math.max(10000, Math.min(delay + 100, 2_147_483_647)),
+        );
+        return () => clearTimeout(timer);
+    }, [campaign, modal, busy, load]);
+
+    function open(next?: Modal) {
+        if (busy) return;
+        setError('');
+        setNotice('');
+        setModal(next);
+    }
+
+    async function apply(path: string, payload: object, message: string) {
+        if (!data || busy) return;
+        setBusy(true);
+        setError('');
+        try {
+            setData(await request(path, { ...payload, revision: data.revision }));
+            setVersionId('');
+            setModal(undefined);
+            setNotice(message);
+        } catch (reason) {
+            setError(reason instanceof Error ? reason.message : 'Změnu se nepodařilo uložit.');
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    if (!data)
+        return (
+            <main className="mx-auto max-w-md space-y-4 p-8">
+                <h1>Správa podpisů</h1>
+                {busy ? (
+                    <p role="status">Načítám přehled…</p>
+                ) : (
+                    <>
+                        <p role="alert">{error}</p>
+                        <button className="primary" type="button" onClick={() => void load()}>
+                            Zkusit znovu
+                        </button>
+                    </>
+                )}
+            </main>
+        );
+
+    const { accounts } = data;
+    const account = accounts.find((item) => item.email === email) ?? accounts[0];
+    const locked = data.mode === 'demo' && account.email === PILOT_EMAIL;
+    const path = 'accounts/' + encodeURIComponent(account.email) + '/';
+    const { versions, baselineId, conflict, verifiedId: current } = account;
+    const latest = versions.at(-1);
+    const selected = conflict ? baselineId : account.status === 'verified' ? current : latest?.id;
+    const version = versions.find((item) => item.id === (versionId || selected));
+    const history = version?.id !== selected;
+    const number = (id: string | null) => versions.findIndex((item) => item.id === id) + 1;
+    const assigned = !!baselineId && data.campaign.active;
+    const blocked = assignmentBlock(account, data);
+    const saved = 'Verze byla uložena ke kontrole.';
+    const allowPF = data.campaign.active && (data.mode === 'demo' || data.campaign.exchangeCleared);
+    const demoPreview = data.mode === 'demo' && data.revision === 0 && !!current;
+    const errorBanner = error && <p role="alert">{error}</p>;
+
+    return (
+        <>
+            <header className="masthead">
+                <div className="wrap flex items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-x-5 gap-y-1">
+                        <span className="wordmark">HAGEMANN</span>
+                        <h1>Správa podpisů</h1>
+                    </div>
+                    <div className="flex items-center gap-3">
+                        <span className="hidden text-sm font-medium text-slate-500 sm:block">
+                            Microsoft 365
+                        </span>
+                        <span className="environment">
+                            {data.mode === 'demo' ? 'Testovací režim' : 'Pilot'}
+                        </span>
+                        <button
+                            className="icon-btn"
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void load()}
+                            title="Obnovit přehled"
+                            aria-label="Obnovit přehled"
+                        >
+                            <Icon name="refresh" />
+                        </button>
+                    </div>
+                </div>
+            </header>
+            <main className="wrap space-y-5 py-5" aria-busy={busy} data-mode={data.mode}>
+                <CampaignBanner data={data} manage={() => open('campaign')} />
+                {data.mode === 'pilot' &&
+                    data.campaign.active &&
+                    !data.campaign.exchangeCleared && (
+                        <p className="warning">
+                            <strong>Nasazení PF čeká na kontrolu Exchange.</strong> Zatím můžete
+                            podpis ověřit a zobrazit s PF v náhledu. Před nasazením zkontrolujte
+                            pravidlo „HAGEMANN PF 2027 - temporary“.
+                        </p>
+                    )}
+                {!modal && errorBanner}
+                {notice && (
+                    <p className="toast" role="status">
+                        {notice}
+                    </p>
+                )}
+                <div className="workspace">
+                    <AccountList
+                        accounts={accounts}
+                        selected={account}
+                        select={(next) => {
+                            setEmail(next.email);
+                            setVersionId('');
+                        }}
+                    />
+                    <article className="panel detail">
+                        <header className="flex flex-wrap items-center justify-between gap-3">
+                            <div>
+                                <div className="flex flex-wrap items-center gap-3">
+                                    <h2>{account.name}</h2>
+                                    <Status account={account} />
+                                </div>
+                                <p className="muted mt-1">
+                                    {account.email} · {account.group}
+                                </p>
+                            </div>
+                            {!locked && !conflict && (
+                                <div className="flex flex-wrap gap-2">
+                                    <button
+                                        type="button"
+                                        className={version ? 'secondary' : 'primary'}
+                                        onClick={() => open('import')}
+                                    >
+                                        <Icon name="upload" />
+                                        Importovat
+                                    </button>
+                                    {version && (
+                                        <button
+                                            className="primary"
+                                            type="button"
+                                            onClick={() => open('edit')}
+                                        >
+                                            <Icon name="pencil" />
+                                            {history ? 'Vytvořit kopii' : 'Upravit'}
+                                        </button>
+                                    )}
+                                </div>
+                            )}
+                        </header>
+
+                        {conflict && (
+                            <div className="warning flex flex-wrap items-center justify-between gap-3">
+                                <p>
+                                    Podpis se změnil během kampaně. Původní verze{' '}
+                                    {number(baselineId)}, nová verze {number(current)}.
+                                </p>
+                                <button
+                                    type="button"
+                                    className="secondary"
+                                    onClick={() => open('resolve')}
+                                >
+                                    Vyřešit konflikt
+                                </button>
+                            </div>
+                        )}
+
+                        {version ? (
+                            <>
+                                <div className="metadata flex flex-wrap items-center justify-between gap-2">
+                                    <span>
+                                        <strong>
+                                            Verze {number(version.id)} · {version.name}
+                                        </strong>{' '}
+                                        · {sources[version.source]} · {prague(version.createdAt)}
+                                    </span>
+                                    <button
+                                        type="button"
+                                        className="text-btn"
+                                        onClick={() => open('history')}
+                                    >
+                                        <Icon name="history" />
+                                        Historie ({versions.length})
+                                    </button>
+                                </div>
+                                {history ? (
+                                    <div className="notice flex flex-wrap items-center justify-between gap-2">
+                                        <span>Prohlížíte jinou verzi z historie.</span>
+                                        <button
+                                            className="text-btn"
+                                            onClick={() => setVersionId('')}
+                                        >
+                                            Zpět na vybranou verzi
+                                        </button>
+                                    </div>
+                                ) : (
+                                    !version.verifiedAt &&
+                                    !conflict && (
+                                        <div className="notice flex flex-wrap items-center justify-between gap-2">
+                                            <span>Porovnejte obě varianty s Outlookem.</span>
+                                            <button
+                                                className="primary"
+                                                type="button"
+                                                onClick={() => open('verify')}
+                                            >
+                                                <Icon name="check" />
+                                                Ověřit verzi
+                                            </button>
+                                        </div>
+                                    )
+                                )}
+                                <Preview
+                                    key={[version.id, assigned, allowPF, demoPreview].join('-')}
+                                    version={version}
+                                    allowPF={data.campaign.active}
+                                    initialPF={
+                                        allowPF &&
+                                        ((assigned && baselineId === version.id) || demoPreview)
+                                    }
+                                />
+                            </>
+                        ) : (
+                            <div className="empty">
+                                <Icon name="mail" />
+                                <strong>Podpis zatím chybí</strong>
+                                <p>
+                                    {locked
+                                        ? 'Import bude dostupný v pilotním režimu.'
+                                        : 'Importujte HTML nebo vložte podpis z Outlooku.'}
+                                </p>
+                            </div>
+                        )}
+                        <footer className="flex flex-wrap items-center justify-between gap-3">
+                            <p>
+                                <strong>PF 2027</strong> ·{' '}
+                                {assigned
+                                    ? 'Přiřazeno k verzi ' +
+                                      number(baselineId) +
+                                      (allowPF ? '' : ' · Pozastaveno do kontroly Exchange')
+                                    : blocked || 'Nepřiřazeno'}
+                            </p>
+                            {assigned && !conflict && !history && (
+                                <button
+                                    className="secondary"
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() =>
+                                        void apply(
+                                            'campaign/restore',
+                                            { email: account.email },
+                                            'Původní podpis byl obnoven.',
+                                        )
+                                    }
+                                >
+                                    Obnovit podpis bez PF
+                                </button>
+                            )}
+                            {!blocked && !history && (
+                                <button
+                                    className="secondary"
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() =>
+                                        void apply(
+                                            'campaign/assign',
+                                            { email: account.email },
+                                            'PF bylo přiřazeno.',
+                                        )
+                                    }
+                                >
+                                    <Icon name="star" />
+                                    Přiřadit PF
+                                </button>
+                            )}
+                        </footer>
+                    </article>
+                </div>
+            </main>
+
+            {modal && (
+                <Dialog title={titles[modal]} onClose={() => open()}>
+                    {(modal === 'edit' || modal === 'import') && (
+                        <SignatureForm
+                            initial={modal === 'edit' ? version : undefined}
+                            email={account.email}
+                            onSave={(payload) => apply(path + 'versions', payload, saved)}
+                        />
+                    )}
+                    {modal === 'history' && (
+                        <History
+                            account={account}
+                            open={(id) => {
+                                setVersionId(id);
+                                open();
+                            }}
+                        />
+                    )}
+                    {modal === 'campaign' && (
+                        <CampaignManager
+                            data={data}
+                            busy={busy}
+                            apply={(command, group) =>
+                                void apply(
+                                    'campaign/' + command,
+                                    { group },
+                                    'Kampaň byla aktualizována.',
+                                )
+                            }
+                        />
+                    )}
+                    {modal === 'verify' && latest && (
+                        <form
+                            className="space-y-5"
+                            onSubmit={(event) => {
+                                event.preventDefault();
+                                void apply(
+                                    path + 'versions/' + encodeURIComponent(latest.id) + '/verify',
+                                    {},
+                                    'Podpis byl ověřen.',
+                                );
+                            }}
+                        >
+                            <p>
+                                {account.email} · Verze {versions.length} · {latest.name}
+                            </p>
+                            <label className="check-label">
+                                <input type="checkbox" required />
+                                Nové zprávy odpovídají Outlooku (
+                                {latest.newHtml ? 's podpisem' : 'bez podpisu'}).
+                            </label>
+                            <label className="check-label">
+                                <input type="checkbox" required />
+                                Odpovědi a přeposílání odpovídají Outlooku (
+                                {latest.replyHtml ? 's podpisem' : 'bez podpisu'}).
+                            </label>
+                            {assigned && (
+                                <p className="warning">
+                                    Nová ověřená verze vyvolá konflikt s verzí před kampaní.
+                                </p>
+                            )}
+                            <button className="primary" type="submit" disabled={busy}>
+                                Potvrdit ověření
+                            </button>
+                        </form>
+                    )}
+                    {modal === 'resolve' && (
+                        <div className="space-y-5">
+                            <p>
+                                U účtu {account.email} skončí přiřazení PF. Zvolte, kterou ověřenou
+                                verzi ponechat. Obě zůstanou v historii.
+                            </p>
+                            <div className="flex flex-wrap gap-2">
+                                <button
+                                    type="button"
+                                    className="primary"
+                                    disabled={busy}
+                                    onClick={() =>
+                                        void apply(
+                                            path + 'resolve',
+                                            { keep: 'baseline' },
+                                            'Původní podpis byl obnoven.',
+                                        )
+                                    }
+                                >
+                                    Obnovit původní verzi {number(baselineId)}
+                                </button>
+                                <button
+                                    type="button"
+                                    className="secondary"
+                                    disabled={busy}
+                                    onClick={() =>
+                                        void apply(
+                                            path + 'resolve',
+                                            { keep: 'current' },
+                                            'Nová verze byla zachována.',
+                                        )
+                                    }
+                                >
+                                    Ponechat novou verzi {number(current)}
+                                </button>
+                            </div>
+                        </div>
+                    )}
+                    {errorBanner}
+                </Dialog>
+            )}
+        </>
+    );
 }

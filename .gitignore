@@ -1,4 +1,12 @@
 # Logs
+*.sqlite*
+*.pfx
+*.pem
+*.key
+*.crt
+*.cer
+output/playwright/
+.playwright-cli/
 logs
 *.log
 npm-debug.log*
