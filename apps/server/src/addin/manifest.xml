@@ -4,7 +4,7 @@
            xmlns:bt="http://schemas.microsoft.com/office/officeappbasictypes/1.0"
            xsi:type="MailApp">
     <Id>4e49a598-7c58-4c36-ab62-a3fb92fd45e9</Id>
-    <Version>1.0.0.0</Version>
+    <Version>1.0.1.0</Version>
     <ProviderName>HAGEMANN</ProviderName>
     <DefaultLocale>cs-CZ</DefaultLocale>
     <DisplayName DefaultValue="Podpisy HAGEMANN"/>
@@ -38,6 +38,28 @@
                     </Runtimes>
                     <DesktopFormFactor>
                         <FunctionFile resid="WebRuntime"/>
+                        <ExtensionPoint xsi:type="MessageComposeCommandSurface">
+                            <OfficeTab id="TabDefault">
+                                <Group id="HagemannSignatures">
+                                    <Label resid="GroupLabel"/>
+                                    <Control xsi:type="Button" id="OpenSignaturePane">
+                                        <Label resid="PaneLabel"/>
+                                        <Supertip>
+                                            <Title resid="PaneLabel"/>
+                                            <Description resid="PaneDescription"/>
+                                        </Supertip>
+                                        <Icon>
+                                            <bt:Image size="16" resid="Icon16"/>
+                                            <bt:Image size="32" resid="Icon32"/>
+                                            <bt:Image size="80" resid="Icon80"/>
+                                        </Icon>
+                                        <Action xsi:type="ShowTaskpane">
+                                            <SourceLocation resid="WebRuntime"/>
+                                        </Action>
+                                    </Control>
+                                </Group>
+                            </OfficeTab>
+                        </ExtensionPoint>
                         <ExtensionPoint xsi:type="LaunchEvent">
                             <LaunchEvents>
                                 <LaunchEvent Type="OnNewMessageCompose" FunctionName="onNewMessage"/>
@@ -49,10 +71,22 @@
                 </Host>
             </Hosts>
             <Resources>
+                <bt:Images>
+                    <bt:Image id="Icon16" DefaultValue="{{origin}}/addin/icon.bmp?size=16"/>
+                    <bt:Image id="Icon32" DefaultValue="{{origin}}/addin/icon.bmp?size=32"/>
+                    <bt:Image id="Icon80" DefaultValue="{{origin}}/addin/icon.bmp?size=80"/>
+                </bt:Images>
                 <bt:Urls>
                     <bt:Url id="WebRuntime" DefaultValue="{{origin}}/addin/runtime.html"/>
                     <bt:Url id="ClassicRuntime" DefaultValue="{{origin}}/addin/runtime.js"/>
                 </bt:Urls>
+                <bt:ShortStrings>
+                    <bt:String id="GroupLabel" DefaultValue="HAGEMANN"/>
+                    <bt:String id="PaneLabel" DefaultValue="Podpis HAGEMANN"/>
+                </bt:ShortStrings>
+                <bt:LongStrings>
+                    <bt:String id="PaneDescription" DefaultValue="Otevře panel podpisu pro právě rozepsanou zprávu."/>
+                </bt:LongStrings>
             </Resources>
             <WebApplicationInfo>
                 <Id>{{clientId}}</Id>

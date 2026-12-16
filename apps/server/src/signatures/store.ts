@@ -15,10 +15,10 @@ import {
 } from '@outlook-signature-manager/shared';
 import { digest, original, Problem, type Original } from './html.js';
 
-export function databasePath(mode: Dashboard['mode']): string {
+export function databasePath(mode: Dashboard['mode'], readOnly = false): string {
     const home = process.env.LOCALAPPDATA || join(homedir(), '.local', 'share');
     const folder = join(home, 'Hagemann', 'OutlookSignatureManager');
-    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    if (!readOnly) mkdirSync(folder, { recursive: true, mode: 0o700 });
     const repo = fileURLToPath(new URL('../../../../', import.meta.url));
     const path = relative(realpathSync(repo), realpathSync(folder));
     if (!isAbsolute(path) && !path.startsWith('..' + sep))
@@ -49,8 +49,24 @@ export class SignatureStore {
         file: string,
         private readonly exchangeCleared = false,
         private readonly clock: () => Date = () => new Date(),
+        readonly addinOnly = false,
     ) {
-        this.db = new DatabaseSync(file);
+        if (addinOnly && mode !== 'pilot')
+            throw new Error('Add-in server requires a pilot database.');
+        this.db = new DatabaseSync(file, { readOnly: addinOnly });
+        if (addinOnly) {
+            try {
+                if (
+                    this.db.prepare('SELECT mode FROM settings WHERE id=1').get()?.mode !== 'pilot'
+                ) {
+                    throw new Error('Invalid pilot database.');
+                }
+            } catch (error) {
+                this.db.close();
+                throw error;
+            }
+            return;
+        }
         this.db.exec(`
             PRAGMA busy_timeout=3000;
             CREATE TABLE IF NOT EXISTS settings (
@@ -87,7 +103,7 @@ export class SignatureStore {
     }
 
     private transaction<T>(work: () => T): T {
-        this.db.exec('BEGIN IMMEDIATE');
+        this.db.exec(this.addinOnly ? 'BEGIN' : 'BEGIN IMMEDIATE');
         try {
             const result = work();
             this.db.exec('COMMIT');
@@ -148,9 +164,11 @@ export class SignatureStore {
             .get() as unknown as Settings;
         // An exclusive deadline also applies on the first request after a server restart.
         if (!settings.endedAt && Date.parse(now) >= Date.parse(PF_END)) {
-            this.end(PF_END);
+            if (!this.addinOnly) {
+                this.end(PF_END);
+                settings.revision++;
+            }
             settings.endedAt = PF_END;
-            settings.revision++;
         }
         const rows = this.db
             .prepare(
@@ -226,6 +244,7 @@ export class SignatureStore {
     }
 
     change(revision: unknown, change: Change): Dashboard {
+        if (this.addinOnly) throw new Problem(403, 'Služba doplňku má přístup jen pro čtení.');
         return this.transaction(() => {
             const now = this.clock().toISOString();
             const state = this.snapshot(now);

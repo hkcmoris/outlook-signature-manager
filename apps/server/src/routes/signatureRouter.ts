@@ -34,6 +34,20 @@ export function signatureRouter(store: SignatureStore, authenticate?: Authentica
         const token = req.get('authorization')?.match(/^Bearer (\S+)$/i)?.[1];
         if (!token || !(await authenticate(token)))
             throw new Problem(401, 'Neplatná identita doplňku.');
+        // Only accept the two success callbacks from a verified pilot identity.
+        // No message identifiers or signature data are part of the acknowledgement.
+        if ('event' in req.query) {
+            const event = req.query.event;
+            if (
+                !store.addinOnly ||
+                Object.keys(req.query).length !== 1 ||
+                (event !== 'applied-new' && event !== 'applied-reply')
+            ) {
+                throw new Problem(400, 'Neplatné potvrzení doplňku.');
+            }
+            res.sendStatus(204);
+            return;
+        }
         const { sender, mode } = req.query;
         if (typeof sender !== 'string' || sender.toLowerCase() !== PILOT_EMAIL) {
             res.sendStatus(204);
@@ -45,13 +59,19 @@ export function signatureRouter(store: SignatureStore, authenticate?: Authentica
         else res.json({ html });
     });
 
-    router.use(
-        (req, _res, next) => {
-            if (!localAdmin(req)) throw new Problem(403, 'Administrace je dostupná jen místně.');
-            next();
-        },
-        json({ limit: '512kb' }),
-    );
+    if (store.addinOnly) return router;
+
+    router.use((req, _res, next) => {
+        if (!localAdmin(req)) throw new Problem(403, 'Administrace je dostupná jen místně.');
+        next();
+    }, adminRouter(store));
+    return router;
+}
+
+// Each host authenticates the request before mounting these shared operations.
+export function adminRouter(store: SignatureStore): Router {
+    const router = Router();
+    router.use(json({ limit: '512kb' }));
 
     router.get('/dashboard', (_req, res) => {
         res.json(store.dashboard());

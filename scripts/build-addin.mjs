@@ -1,6 +1,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { officeIcon } from '../apps/server/src/addin/icon.ts';
 
 const root = new URL('../', import.meta.url);
 const source = new URL('apps/server/src/addin/', root);
@@ -41,21 +42,4 @@ writeFileSync(
     JSON.stringify({ allowed: [`${origin}/addin/runtime.js`] }),
 );
 
-// Generate a 64px Office icon without bundling any personal signature assets.
-const icon = Buffer.alloc(54 + 64 * 64 * 3);
-icon.write('BM');
-icon.writeUInt32LE(icon.length, 2);
-icon.writeUInt32LE(54, 10);
-icon.writeUInt32LE(40, 14);
-icon.writeUInt32LE(64, 18);
-icon.writeUInt32LE(64, 22);
-icon.writeUInt16LE(1, 26);
-icon.writeUInt16LE(24, 28);
-for (let y = 0; y < 64; y++) {
-    for (let x = 0; x < 64; x++) {
-        const letter =
-            x >= 14 && x < 50 && y >= 12 && y < 52 && (x < 24 || x >= 40 || (y >= 28 && y < 36));
-        icon.writeUIntLE(letter ? 0xffffff : 0x13437d, 54 + 3 * (y * 64 + x), 3);
-    }
-}
-writeFileSync(new URL('addin/icon.bmp', output), icon);
+writeFileSync(new URL('addin/icon.bmp', output), officeIcon(64));

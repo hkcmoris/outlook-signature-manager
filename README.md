@@ -4,6 +4,8 @@ MVP pro Microsoft 365 spravuje ověřené osobní podpisy a samostatnou kampaň 
 
 **[Výsledky pilotu a meze ověření](docs/pilot.md)** · [Import OM](docs/import-classic.md) · [Pravidlo Exchange](docs/exchange.md) · [Nasazení doplňku a testovací matice](docs/outlook-addin.md)
 
+**[Interní správa podpisů](https://outlook.hgmann.local/)** používá Microsoft Entra ID a účet `admin@hagemann.cz`. [Stav doplňku](https://outlook.hgmann.local/status) zůstává dostupný bez přihlášení. Viz [instalace a zabezpečení administrace](docs/admin.md) a [pilot na WIN-ABRA a TERMINAL2016](docs/windows-pilot.md).
+
 ## Spuštění na místním počítači
 
 Použijte Node.js podle `.nvmrc` (minimálně 22.18, méně než 27) a npm 10 nebo novější. V kořeni projektu spusťte následující příkazy.
@@ -45,7 +47,7 @@ Pilot umožňuje pouze `ondrej.moravec@hagemann.cz`. Bez kompletní konfigurace 
 
 ## Data, oprávnění a konfigurace
 
-`apps/server` naslouchá pouze na 127.0.0.1. Administrace je určena pro důvěryhodný počítač jednoho správce. Nemá vlastní přihlášení. Jiný místní proces se k ní může připojit. Nevystavujte ji na sdíleném počítači, v síti ani přes proxy. Pro doplněk povolte na HTTPS proxy pouze přesné cesty uvedené v [návodu](docs/outlook-addin.md) a omezte počet požadavků. Nezapisujte do logů parametry URL ani tokeny.
+Místní vývojový server na 127.0.0.1 nemá vlastní přihlášení. Jiný místní proces se k němu může připojit. Nevystavujte jej na sdíleném počítači, v síti ani přes proxy. Interní IIS předává výhradně vybrané cesty dvěma odděleným službám. Web správy má vlastní kontrolu identity v `apps/server/src/admin`. Doplněk má samostatnou registraci a přístup k databázi jen pro čtení. Nezapisujte do logů parametry URL, cookies ani tokeny.
 
 Databáze `demo.sqlite` a `pilot.sqlite` a složka `originals` leží ve Windows v `%LOCALAPPDATA%\Hagemann\OutlookSignatureManager`. Mimo Windows služba standardně používá `~/.local/share/Hagemann/OutlookSignatureManager`. Úložiště není samostatně šifrované. Použijte soukromý profil, šifrovaný disk a řízenou zálohu mimo Git. Zálohujte databázi při zastavené službě spolu s původními soubory. SQLite blokuje přepis a smazání uložených verzí. SHA-256 váže obsah na konkrétní účet. Ověření a přiřazení jsou uložená samostatně. Správce disku má stále přístup k souborům.
 
@@ -55,6 +57,7 @@ Server uchovává přijaté HTML a zvlášť bezpečný náhled. Při importu p�
 | --- | --- |
 | `PORT`, `LOG_LEVEL` | Místní port 3000 a úroveň logů info |
 | `SIGNATURE_MODE` | `demo` nebo `pilot`, oddělená data |
+| `ADDIN_ONLY` | Výchozí `false`. Při `true` musí být nastavený pilot a Entra. Server otevře existující pilotní databázi jen pro čtení a vypne administraci i na localhostu |
 | `PF_EXCHANGE_CLEARED` | Výchozí `false`. Zapnout pouze po vyřešení překryvu. Server v pilotu při hodnotě `true` vyžaduje všechna tři ID |
 | `ADDIN_ORIGIN` | HTTPS adresa doplňku bez koncového lomítka. Server neposkytuje TLS sám |
 | `ADDIN_CLIENT_ID` | ID aplikace Entra při sestavení manifestu a ověřování tokenu |

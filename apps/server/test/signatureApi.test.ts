@@ -1,10 +1,14 @@
-import { deepStrictEqual, strictEqual } from 'node:assert/strict';
+import { deepStrictEqual, strictEqual, throws } from 'node:assert/strict';
 import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { generateKeyPair, SignJWT, type JWTPayload } from 'jose';
 import { PF_HTML, PILOT_EMAIL, type Dashboard } from '@outlook-signature-manager/shared';
 import { createApp } from '../src/app.js';
 import { createHandler, type ComposeItem } from '../src/addin/handler.js';
+import { getBooleanEnv } from '../src/config/env.js';
 import { pilotAuthenticator, type Authenticate } from '../src/signatures/identity.js';
 import { SignatureStore } from '../src/signatures/store.js';
 
@@ -13,8 +17,8 @@ const email = PILOT_EMAIL;
 const accountPath = '/accounts/' + encodeURIComponent(email) + '/versions';
 const sample = { name: 'OM', source: 'web', newHtml: '<p>New</p>', replyHtml: '<b>Reply</b>' };
 
-async function serve(t: TestContext, store: SignatureStore, auth?: Authenticate) {
-    const server = createApp(store, auth).listen(0, '127.0.0.1');
+async function serve(t: TestContext, store: SignatureStore, auth?: Authenticate, assets?: string) {
+    const server = createApp(store, auth, assets).listen(0, '127.0.0.1');
     t.after(async () => {
         server.close();
         await once(server, 'close');
@@ -32,6 +36,104 @@ async function serve(t: TestContext, store: SignatureStore, auth?: Authenticate)
             fetch(base + path, { method: 'POST', headers: admin, body: JSON.stringify(body) }),
     };
 }
+
+void test('server flags reject invalid values instead of silently enabling the admin server', () => {
+    for (const name of ['ADDIN_ONLY', 'PF_EXCHANGE_CLEARED']) {
+        strictEqual(getBooleanEnv(name, {}), false);
+        strictEqual(getBooleanEnv(name, { [name]: 'false' }), false);
+        strictEqual(getBooleanEnv(name, { [name]: 'true' }), true);
+        for (const value of ['', '1', 'true ', 'TRUE', 'yes', 'on']) {
+            throws(() => getBooleanEnv(name, { [name]: value }), /Invalid/);
+        }
+    }
+});
+
+void test('add-in-only serves just Outlook assets and authenticated pilot signatures without writes', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'signature-addin-'));
+    const path = join(dir, 'pilot.sqlite');
+    let now = new Date('2027-01-09T22:59:59Z');
+    const reader = () => new SignatureStore('pilot', path, true, () => now, true);
+    throws(() => new SignatureStore('demo', path, true, () => now, true), /pilot/);
+    throws(reader);
+    const initial = new SignatureStore('pilot', path, true, () => now);
+    const pending = initial.change(0, {
+        action: 'import',
+        email,
+        input: { ...sample, source: 'web' },
+    });
+    const version = pending.accounts[0].versions[0].id;
+    initial.change(1, { action: 'verify', email, version });
+    initial.change(2, { action: 'assign', target: { email } });
+    initial.close();
+    const saved = readFileSync(path);
+    const store = reader();
+    const { base, post, origin } = await serve(
+        t,
+        store,
+        (token) => Promise.resolve(token === 'test'),
+        dir,
+    );
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+    mkdirSync(join(dir, 'addin'));
+    mkdirSync(join(dir, '.well-known'));
+    for (const asset of [
+        '/manifest.xml',
+        '/addin/runtime.html',
+        '/addin/runtime.js',
+        '/addin/icon.bmp',
+        '/.well-known/microsoft-officeaddins-allowed.json',
+    ]) {
+        writeFileSync(join(dir, asset), 'test');
+        strictEqual((await fetch(origin + asset)).status, 200);
+        strictEqual((await fetch(origin + asset, { method: 'HEAD' })).status, 200);
+    }
+    writeFileSync(join(dir, 'addin/other.txt'), 'private');
+    for (const route of [
+        '/',
+        '/index.html',
+        '/api/health',
+        '/api/v1/dashboard',
+        '/api/v1/signature/',
+        '/addin/other.txt',
+        '/pilot.sqlite',
+        '/addin/runtime.js.map',
+    ]) {
+        strictEqual((await fetch(origin + route, { headers: admin })).status, 404, route);
+    }
+    for (const route of [
+        accountPath,
+        accountPath + '/' + version + '/verify',
+        '/accounts/' + email + '/resolve',
+        '/campaign/assign',
+        '/campaign/restore',
+        '/campaign/end',
+        '/signature',
+    ]) {
+        strictEqual((await post(route, { revision: 3, email })).status, 404, route);
+    }
+    throws(() => store.change(3, { action: 'end' }), /čtení/);
+    const signature = base + '/signature?mode=new&sender=';
+    const headers = { Authorization: 'Bearer test' };
+    for (const event of ['applied-new', 'applied-reply']) {
+        const ack = base + '/signature?event=' + event;
+        strictEqual((await fetch(ack)).status, 401);
+        strictEqual((await fetch(ack, { headers })).status, 204);
+        strictEqual((await fetch(ack + '&mode=new', { headers })).status, 400);
+        strictEqual((await fetch(ack + '&event=' + event, { headers })).status, 400);
+    }
+    strictEqual((await fetch(base + '/signature?event=unknown', { headers })).status, 400);
+    strictEqual((await fetch(signature + email, { headers: admin })).status, 401);
+    strictEqual((await fetch(signature + 'other@example.test', { headers })).status, 204);
+    deepStrictEqual(await (await fetch(signature + email, { headers })).json(), {
+        html: sample.newHtml + PF_HTML,
+    });
+    now = new Date('2027-01-09T23:00:00Z');
+    deepStrictEqual(await (await fetch(signature + email, { headers })).json(), {
+        html: sample.newHtml,
+    });
+    deepStrictEqual(readFileSync(path), saved);
+});
 
 void test('admin routes are loopback only, reject foreign origins, accidental proxies, malformed input and stale writes', async (t) => {
     const { base, post } = await serve(

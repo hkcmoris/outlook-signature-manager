@@ -2,7 +2,16 @@ import { useCallback, useEffect, useState } from 'react';
 import { PILOT_EMAIL, type Dashboard } from '@outlook-signature-manager/shared';
 import { AccountList, History, Preview } from './Accounts.js';
 import { assignmentBlock, CampaignBanner, CampaignManager } from './Campaign.js';
+import { PendingReview, ReviewChecks } from './Review.js';
 import { SignatureForm } from './SignatureForm.js';
+import {
+    checkSession,
+    logout,
+    requestDashboard,
+    requiresSession,
+    type Session,
+} from './adminAuth.js';
+import { SignIn } from './SignIn.js';
 import { Dialog, Icon, prague, sources, Status } from './ui.js';
 
 const titles = {
@@ -16,22 +25,37 @@ const titles = {
 
 type Modal = keyof typeof titles;
 
-async function request(path: string, body?: object): Promise<Dashboard> {
-    const response = await fetch('/api/v1/' + path, {
-        method: body ? 'POST' : 'GET',
-        headers: { 'X-Signature-Admin': '1', 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        cache: 'no-store',
-        signal: AbortSignal.timeout(15000),
-    });
-    if (!response.ok) {
-        const problem = (await response.json()) as { error?: { message?: string } };
-        throw new Error(problem.error?.message ?? 'Požadavek selhal (' + response.status + ').');
-    }
-    return (await response.json()) as Dashboard;
+export function App() {
+    return requiresSession(window.location.origin) ? <HostedAdmin /> : <Administration />;
 }
 
-export function App() {
+function HostedAdmin() {
+    const [session, setSession] = useState<Session>();
+    useEffect(() => {
+        let active = true;
+        void checkSession(window.location.search).then((result) => {
+            if (active) setSession(result);
+        });
+        function restore(event: PageTransitionEvent) {
+            if (event.persisted) window.location.reload();
+        }
+        window.addEventListener('pageshow', restore);
+        return () => {
+            active = false;
+            window.removeEventListener('pageshow', restore);
+        };
+    }, []);
+
+    if (!session?.authenticated) return <SignIn session={session} />;
+    return <Administration adminEmail={session.email} onSessionLost={setSession} />;
+}
+
+interface AdministrationProps {
+    adminEmail?: string;
+    onSessionLost?: (session: Session) => void;
+}
+
+function Administration({ adminEmail, onSessionLost }: AdministrationProps) {
     const [data, setData] = useState<Dashboard>();
     const [email, setEmail] = useState('');
     const [versionId, setVersionId] = useState('');
@@ -45,18 +69,32 @@ export function App() {
         setError('');
         setNotice('');
         try {
-            const result = await request('dashboard');
+            const result = await requestDashboard('dashboard', undefined, onSessionLost);
             setData(result);
             setEmail((previous) => previous || result.accounts[0].email);
             setVersionId('');
         } catch {
             setError(
-                'Nepodařilo se načíst podpisy. Zkontrolujte připojení k místní službě a obnovte přehled.',
+                adminEmail
+                    ? 'Nepodařilo se načíst podpisy. Zkuste to znovu.'
+                    : 'Nepodařilo se načíst podpisy. Zkontrolujte připojení k místní službě a obnovte přehled.',
             );
         } finally {
             setBusy(false);
         }
-    }, []);
+    }, [adminEmail, onSessionLost]);
+
+    async function signOut() {
+        setBusy(true);
+        try {
+            await logout();
+            onSessionLost?.({ authenticated: false, reason: 'logout' });
+            window.location.replace('/?auth=logout');
+        } catch {
+            setError('Odhlášení se nepodařilo potvrdit. Zkontrolujte připojení a zkuste to znovu.');
+            setBusy(false);
+        }
+    }
 
     useEffect(() => {
         void load();
@@ -91,7 +129,13 @@ export function App() {
         setBusy(true);
         setError('');
         try {
-            setData(await request(path, { ...payload, revision: data.revision }));
+            setData(
+                await requestDashboard(
+                    path,
+                    { ...payload, revision: data.revision },
+                    onSessionLost,
+                ),
+            );
             setVersionId('');
             setModal(undefined);
             setNotice(message);
@@ -102,10 +146,25 @@ export function App() {
         }
     }
 
+    const accountMenu = adminEmail && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span className="muted break-all">{adminEmail}</span>
+            <button
+                type="button"
+                className="text-btn"
+                disabled={busy}
+                onClick={() => void signOut()}
+            >
+                Odhlásit se
+            </button>
+        </div>
+    );
+
     if (!data)
         return (
             <main className="mx-auto max-w-md space-y-4 p-8">
                 <h1>Správa podpisů</h1>
+                {accountMenu}
                 {busy ? (
                     <p role="status">Načítám přehled…</p>
                 ) : (
@@ -139,15 +198,23 @@ export function App() {
     return (
         <>
             <header className="masthead">
-                <div className="wrap flex items-center justify-between gap-3">
+                <div
+                    className={
+                        adminEmail
+                            ? 'wrap flex flex-wrap items-center justify-between gap-3 py-3'
+                            : 'wrap flex items-center justify-between gap-3'
+                    }
+                >
                     <div className="flex flex-wrap items-center gap-x-5 gap-y-1">
                         <span className="wordmark">HAGEMANN</span>
                         <h1>Správa podpisů</h1>
                     </div>
-                    <div className="flex items-center gap-3">
-                        <span className="hidden text-sm font-medium text-slate-500 sm:block">
-                            Microsoft 365
-                        </span>
+                    <div className="flex flex-wrap items-center gap-3">
+                        {accountMenu || (
+                            <span className="hidden text-sm font-medium text-slate-500 sm:block">
+                                Microsoft 365
+                            </span>
+                        )}
                         <span className="environment">
                             {data.mode === 'demo' ? 'Testovací režim' : 'Pilot'}
                         </span>
@@ -272,17 +339,13 @@ export function App() {
                                 ) : (
                                     !version.verifiedAt &&
                                     !conflict && (
-                                        <div className="notice flex flex-wrap items-center justify-between gap-2">
-                                            <span>Porovnejte obě varianty s Outlookem.</span>
-                                            <button
-                                                className="primary"
-                                                type="button"
-                                                onClick={() => open('verify')}
-                                            >
-                                                <Icon name="check" />
-                                                Ověřit verzi
-                                            </button>
-                                        </div>
+                                        <PendingReview
+                                            displayed={number(version.id)}
+                                            offered={number(baselineId ?? current)}
+                                            demo={data.mode === 'demo'}
+                                            edit={version.source === 'edit'}
+                                            verify={() => open('verify')}
+                                        />
                                     )
                                 )}
                                 <Preview
@@ -399,16 +462,7 @@ export function App() {
                             <p>
                                 {account.email} · Verze {versions.length} · {latest.name}
                             </p>
-                            <label className="check-label">
-                                <input type="checkbox" required />
-                                Nové zprávy odpovídají Outlooku (
-                                {latest.newHtml ? 's podpisem' : 'bez podpisu'}).
-                            </label>
-                            <label className="check-label">
-                                <input type="checkbox" required />
-                                Odpovědi a přeposílání odpovídají Outlooku (
-                                {latest.replyHtml ? 's podpisem' : 'bez podpisu'}).
-                            </label>
+                            <ReviewChecks version={latest} />
                             {assigned && (
                                 <p className="warning">
                                     Nová ověřená verze vyvolá konflikt s verzí před kampaní.

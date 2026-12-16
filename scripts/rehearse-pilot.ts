@@ -8,14 +8,39 @@ import { type ComposeItem, createHandler } from '../apps/server/src/addin/handle
 import { inputFrom } from '../apps/server/src/signatures/html.js';
 import { SignatureStore } from '../apps/server/src/signatures/store.js';
 
-// The only network request reads a local dashboard. All campaign operations use a disposable DB.
-const response = await fetch('http://127.0.0.1:3000/api/v1/dashboard', {
-    redirect: 'error',
-    headers: { 'X-Signature-Admin': '1' },
-    signal: AbortSignal.timeout(5000),
-});
-if (!response.ok) throw new Error('Zkontrolujte místní server na portu 3000.');
-const dashboard = (await response.json()) as Dashboard;
+// All campaign operations use a disposable DB. On WIN-ABRA read through the
+// same read-only store as the add-in without exporting any signature data.
+async function readPilot(): Promise<Dashboard> {
+    if (process.argv[2] === '--read-only') {
+        const path = process.argv[3];
+        if (!path) throw new Error('Chybí cesta k pilotní databázi.');
+        const reader = new SignatureStore('pilot', path, false, undefined, true);
+        try {
+            const state = reader.dashboard();
+            const pilot = state.accounts.find((a) => a.email === email);
+            const current = pilot?.versions.find((v) => v.id === pilot.verifiedId);
+            if (!pilot || !current?.verifiedAt || pilot.baselineId)
+                throw new Error('Kontrola vyžaduje ověřený účet před kampaní.');
+            for (const mode of ['new', 'reply'] as const) {
+                const html = reader.signature(email, mode);
+                const expected = mode === 'new' ? current.newPreview : current.replyPreview;
+                if (html !== (expected || null)) throw new Error('Neshoda s ověřenou verzí.');
+                console.log(mode, 'verified version', pilot.versions.indexOf(current) + 1);
+            }
+            return state;
+        } finally {
+            reader.close();
+        }
+    }
+    const response = await fetch('http://127.0.0.1:3000/api/v1/dashboard', {
+        redirect: 'error',
+        headers: { 'X-Signature-Admin': '1' },
+        signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) throw new Error('Zkontrolujte místní server na portu 3000.');
+    return (await response.json()) as Dashboard;
+}
+const dashboard = await readPilot();
 const account = dashboard.accounts.find((a) => a.email === email);
 const version = account?.versions.find((v) => v.id === account.verifiedId && v.verifiedAt);
 if (dashboard.mode !== 'pilot' || !version || account?.status !== 'verified' || account.conflict) {

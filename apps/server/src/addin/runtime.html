@@ -2,11 +2,48 @@
 <html lang="cs">
     <head>
         <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
         <title>Podpisy HAGEMANN</title>
+        <style>
+            body {
+                margin: 20px;
+                font:
+                    14px/1.5 'Segoe UI',
+                    sans-serif;
+                color: #172f49;
+            }
+            h1 {
+                font-size: 19px;
+            }
+            button {
+                font: inherit;
+                font-weight: 600;
+                padding: 8px 14px;
+                border: 0;
+                border-radius: 4px;
+                color: white;
+                background: #13437d;
+                cursor: pointer;
+            }
+            button:disabled {
+                background: #647585;
+                cursor: default;
+            }
+        </style>
         <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
+        <script>
+            // Web and new Outlook load this page. Classic loads only runtime.js.
+            Office.onReady();
+        </script>
         <script src="/addin/runtime.js"></script>
     </head>
     <body>
-        Ověřený podpis se vkládá automaticky při psaní zpráv v HTML.
+        <h1>Podpis HAGEMANN</h1>
+        <p>
+            Ověřený podpis nahradí podpis v této zprávě včetně případných ručních úprav. Výchozí
+            podpis v Outlooku zůstane beze změny.
+        </p>
+        <button id="insert" type="button" disabled>Vložit ověřený podpis</button>
+        <p id="result" role="status">Čekám na připojení k Outlooku…</p>
     </body>
 </html>

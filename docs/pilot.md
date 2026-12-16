@@ -1,5 +1,7 @@
 # HAGEMANN · kontrola pilotu 15. 12. 2026
 
+Toto je záznam výchozího stavu. Na něj navazuje [instalace služby a registrace Entra 16. 12.](windows-pilot.md).
+
 **Účet** `ondrej.moravec@hagemann.cz`. V místní administraci je ověřená verze 2 z webového editoru, verze 1 zachycuje místní export. Nasazení doplňku má nula účtů. Doplněk není registrovaný v tenantu ani nasazený v Outlooku. Pravidlo Exchange je při této kontrole stále aktivní.
 
 ## Jak byl zjištěn původní podpis
