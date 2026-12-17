@@ -1,4 +1,5 @@
 export const PILOT_EMAIL = 'ondrej.moravec@hagemann.cz';
+export const FORMS_EMAIL = 'formulare@hagemann.cz';
 export const PF_END = '2027-01-09T23:00:00Z';
 export const PF_URL = 'https://hagemann.cz/pf/pf.gif';
 export const PF_HTML = `<div data-hagemann-pf="2027"><img src="${PF_URL}" width="600" height="240" alt="PF HAGEMANN 2027"></div>`;
@@ -24,6 +25,12 @@ export interface SignatureVersion extends SignatureInput {
 }
 
 export interface Account {
+    // Synced mailboxes can have pending backups but never publish signatures.
+    directoryOnly?: boolean;
+    backupUnavailable?: boolean;
+    activity?: { automaticAt: string | null; manualAt: string | null } | null;
+    // Present for the PF-only pilot. Null means counters are unavailable.
+    activation?: { automatic: number; manual: number } | null;
     email: string;
     name: string;
     group: string;
@@ -36,6 +43,12 @@ export interface Account {
 }
 
 export interface Dashboard {
+    directory?: {
+        syncedAt: string | null;
+        stale: boolean;
+        memberCount: number;
+        backupsUnavailable?: boolean;
+    };
     accounts: Account[];
     campaign: {
         endsAt: string;

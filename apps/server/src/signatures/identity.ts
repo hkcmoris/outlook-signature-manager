@@ -7,27 +7,33 @@ const officeClients = new Set([
     'bc59ab01-8403-45c6-8796-ac3ef710b3e3',
 ]);
 
-export type Authenticate = (token: string) => Promise<boolean>;
+// Observing a verified tenant identity never grants permission to fetch a signature.
+export type Authenticate = (
+    token: string,
+    observe?: (oid: string) => void,
+) => Promise<'pilot' | 'probe' | false>;
 
 export function pilotAuthenticator(
     tenant = process.env.ADDIN_TENANT_ID,
     audience = process.env.ADDIN_CLIENT_ID,
     pilot = process.env.ADDIN_PILOT_OID,
     keys?: JWTVerifyGetKey,
+    probe = process.env.ADDIN_ONLY === 'true' ? process.env.ADDIN_PROBE_OID : undefined,
 ): Authenticate | undefined {
     if (!tenant || !audience || !pilot) return undefined;
     if (
-        ![tenant, audience, pilot].every((id) =>
+        probe === pilot ||
+        ![tenant, audience, pilot, ...(probe ? [probe] : [])].every((id) =>
             /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(id),
         )
     ) {
-        throw new Error('Expected lowercase tenant, client and pilot object GUIDs');
+        throw new Error('Expected lowercase GUIDs with distinct pilot and probe identities');
     }
     const authority = 'https://login.microsoftonline.com/' + tenant;
     const resolver =
         keys ??
         createRemoteJWKSet(new URL(authority + '/discovery/v2.0/keys'), { timeoutDuration: 2000 });
-    return async (token: string) => {
+    return async (token, observe) => {
         try {
             const { payload } = await jwtVerify(token, resolver, {
                 issuer: authority + '/v2.0',
@@ -35,15 +41,23 @@ export function pilotAuthenticator(
                 algorithms: ['RS256'],
                 requiredClaims: ['exp', 'iat', 'nbf', 'sub'],
             });
-            return (
-                payload.ver === '2.0' &&
-                payload.tid === tenant &&
-                payload.oid === pilot &&
-                typeof payload.scp === 'string' &&
-                payload.scp.split(' ').includes('access_as_user') &&
-                typeof payload.azp === 'string' &&
-                officeClients.has(payload.azp)
-            );
+            if (
+                payload.ver !== '2.0' ||
+                payload.tid !== tenant ||
+                typeof payload.scp !== 'string' ||
+                !payload.scp.split(' ').includes('access_as_user') ||
+                typeof payload.azp !== 'string' ||
+                !officeClients.has(payload.azp)
+            )
+                return false;
+            if (
+                typeof payload.oid !== 'string' ||
+                !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(payload.oid)
+            )
+                return false;
+            observe?.(payload.oid);
+            if (payload.oid === pilot) return 'pilot';
+            return probe && payload.oid === probe ? 'probe' : false;
         } catch {
             return false;
         }

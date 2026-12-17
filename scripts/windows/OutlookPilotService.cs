@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -21,6 +22,7 @@ internal sealed class OutlookPilotService : ServiceBase
     private volatile bool stopping;
     private long htmlLoads, scriptLoads, accepted, denied, skipped, failed;
     private long appliedNew, appliedReply, eventUnauthorized;
+    private long probeAuto, probeManual;
     private readonly SortedDictionary<string, long> failures = new SortedDictionary<string, long>(StringComparer.Ordinal);
     private static readonly Regex diagnostic = new Regex(
         @"\A/api/v1/signature\?event=(applied-new|applied-reply|compose|format|type|sender|sso|fetch|response|changed|write|timeout|sso-130[0-9]{2}|write-[0-9]{1,5})\z");
@@ -45,6 +47,18 @@ internal sealed class OutlookPilotService : ServiceBase
         else if (status == 204) {
             if (name == "applied-new") Interlocked.Increment(ref appliedNew);
             if (name == "applied-reply") Interlocked.Increment(ref appliedReply);
+        }
+    }
+
+    // Only the verified Node response may mark a forms request. Keep the
+    // marker inside the service and ignore missing, repeated or unknown values.
+    private void CountProbe(HttpResponseMessage reply)
+    {
+        IEnumerable<string> values;
+        if (!reply.Headers.TryGetValues("X-Hagemann-Probe", out values)) return;
+        switch (String.Join(",", values)) {
+            case "auto": Interlocked.Increment(ref probeAuto); break;
+            case "manual": Interlocked.Increment(ref probeManual); break;
         }
     }
 
@@ -76,6 +90,8 @@ internal sealed class OutlookPilotService : ServiceBase
         start.EnvironmentVariables["LOG_LEVEL"] = "silent";
         start.EnvironmentVariables.Remove("NODE_OPTIONS");
         start.EnvironmentVariables.Remove("PF_EXCHANGE_CLEARED");
+        start.EnvironmentVariables.Remove("PF_FORMS_EXCHANGE_CLEARED");
+        start.EnvironmentVariables.Remove("ADDIN_PROBE_OID");
         worker.StartInfo = start;
         worker.EnableRaisingEvents = true;
         worker.Exited += delegate { if (!stopping) Environment.Exit(1); };
@@ -117,6 +133,8 @@ internal sealed class OutlookPilotService : ServiceBase
                 if (source == "192.168.1.112" && request.HttpMethod == "GET" &&
                     request.RawUrl == "/pilot-counters") {
                     var stats = Counters();
+                    response.Headers["X-Hagemann-Probe-Auto"] = Interlocked.Read(ref probeAuto).ToString(CultureInfo.InvariantCulture);
+                    response.Headers["X-Hagemann-Probe-Manual"] = Interlocked.Read(ref probeManual).ToString(CultureInfo.InvariantCulture);
                     response.ContentType = "text/plain";
                     response.ContentLength64 = stats.Length;
                     response.OutputStream.Write(stats, 0, stats.Length);
@@ -167,9 +185,15 @@ internal sealed class OutlookPilotService : ServiceBase
                                         break;
                                     }
                                     switch (response.StatusCode) {
-                                        case 200: Interlocked.Increment(ref accepted); break;
+                                        case 200:
+                                            Interlocked.Increment(ref accepted);
+                                            CountProbe(reply);
+                                            break;
                                         case 401: Interlocked.Increment(ref denied); break;
-                                        case 204: Interlocked.Increment(ref skipped); break;
+                                        case 204:
+                                            Interlocked.Increment(ref skipped);
+                                            CountProbe(reply);
+                                            break;
                                         default: Interlocked.Increment(ref failed); break;
                                     }
                                     break;

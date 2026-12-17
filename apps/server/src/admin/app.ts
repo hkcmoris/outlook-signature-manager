@@ -5,6 +5,8 @@ import { adminRouter } from '../routes/signatureRouter.js';
 import { Problem } from '../signatures/html.js';
 import type { SignatureStore } from '../signatures/store.js';
 import type { AdminIdentity } from './entra.js';
+import type { ReadActivation } from './activation.js';
+import type { MailboxDirectory } from '../signatures/directory.js';
 
 const origin = 'https://outlook.hgmann.local';
 const cookie = '__Host-HagemannAdmin';
@@ -48,6 +50,8 @@ export function createAdminApp(
     identity: AdminIdentity,
     assets: string,
     clock: () => number = Date.now,
+    readActivation?: ReadActivation,
+    directory?: Pick<MailboxDirectory, 'present'>,
 ): Express {
     if (store.addinOnly) throw new Error('Administration requires a writable signature store');
     const app = express();
@@ -163,7 +167,7 @@ export function createAdminApp(
         res.sendStatus(204);
     });
     app.all('/api/v1/signature', (_req, res) => res.sendStatus(404));
-    app.use('/api/v1', authenticated, adminRouter(store));
+    app.use('/api/v1', authenticated, adminRouter(store, readActivation, directory));
     app.use((_req, res) => res.sendStatus(404));
     app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
         // Never log a callback URL, cookie, login failure or signature content.

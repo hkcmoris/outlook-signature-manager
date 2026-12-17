@@ -14,7 +14,12 @@ export const statuses = {
     verified: 'Ověřeno',
     pending: 'Ke kontrole',
     missing: 'Chybí',
+    unavailable: 'Nedostupná',
 };
+
+export function backupState(account: Account): keyof typeof statuses {
+    return account.backupUnavailable ? 'unavailable' : account.status;
+}
 
 export function prague(timestamp: string): string {
     return new Date(timestamp).toLocaleString('cs-CZ', {
@@ -60,9 +65,10 @@ export function Icon({ name }: { name: keyof typeof icons }) {
 }
 
 export function Status({ account }: { account: Account }) {
+    const state = backupState(account);
     return (
-        <span className={`status ${account.conflict ? 'conflict' : account.status}`}>
-            {account.conflict ? 'Konflikt' : statuses[account.status]}
+        <span className={`status ${account.conflict ? 'conflict' : state}`}>
+            {account.conflict ? 'Konflikt' : statuses[state]}
         </span>
     );
 }

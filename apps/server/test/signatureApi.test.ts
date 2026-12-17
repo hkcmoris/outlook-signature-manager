@@ -5,10 +5,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { generateKeyPair, SignJWT, type JWTPayload } from 'jose';
-import { PF_HTML, PILOT_EMAIL, type Dashboard } from '@outlook-signature-manager/shared';
+import {
+    FORMS_EMAIL,
+    PF_END,
+    PF_HTML,
+    PILOT_EMAIL,
+    type Dashboard,
+} from '@outlook-signature-manager/shared';
 import { createApp } from '../src/app.js';
 import { createHandler, type ComposeItem } from '../src/addin/handler.js';
 import { getBooleanEnv } from '../src/config/env.js';
+import { groupId, MailboxDirectory } from '../src/signatures/directory.js';
 import { pilotAuthenticator, type Authenticate } from '../src/signatures/identity.js';
 import { SignatureStore } from '../src/signatures/store.js';
 
@@ -17,8 +24,14 @@ const email = PILOT_EMAIL;
 const accountPath = '/accounts/' + encodeURIComponent(email) + '/versions';
 const sample = { name: 'OM', source: 'web', newHtml: '<p>New</p>', replyHtml: '<b>Reply</b>' };
 
-async function serve(t: TestContext, store: SignatureStore, auth?: Authenticate, assets?: string) {
-    const server = createApp(store, auth, assets).listen(0, '127.0.0.1');
+async function serve(
+    t: TestContext,
+    store: SignatureStore,
+    auth?: Authenticate,
+    assets?: string,
+    directory?: MailboxDirectory,
+) {
+    const server = createApp(store, auth, assets, directory).listen(0, '127.0.0.1');
     t.after(async () => {
         server.close();
         await once(server, 'close');
@@ -38,7 +51,12 @@ async function serve(t: TestContext, store: SignatureStore, auth?: Authenticate,
 }
 
 void test('server flags reject invalid values instead of silently enabling the admin server', () => {
-    for (const name of ['ADDIN_ONLY', 'PF_EXCHANGE_CLEARED']) {
+    for (const name of [
+        'ADDIN_ONLY',
+        'PF_EXCHANGE_CLEARED',
+        'ADMIN_FORMS_PILOT',
+        'PF_FORMS_EXCHANGE_CLEARED',
+    ]) {
         strictEqual(getBooleanEnv(name, {}), false);
         strictEqual(getBooleanEnv(name, { [name]: 'false' }), false);
         strictEqual(getBooleanEnv(name, { [name]: 'true' }), true);
@@ -70,7 +88,7 @@ void test('add-in-only serves just Outlook assets and authenticated pilot signat
     const { base, post, origin } = await serve(
         t,
         store,
-        (token) => Promise.resolve(token === 'test'),
+        (token) => Promise.resolve(token === 'test' ? 'pilot' : false),
         dir,
     );
     t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -170,12 +188,14 @@ void test('admin routes are loopback only, reject foreign origins, accidental pr
     strictEqual((await bad.text()).includes('never echoed'), false);
 });
 
-void test('Entra validation binds the delegated Office token to one tenant, API and pilot object', async () => {
+async function officeTokens() {
     const tid = '00000000-0000-4000-8000-000000000001';
     const aud = '00000000-0000-4000-8000-000000000002';
     const oid = '00000000-0000-4000-8000-000000000003';
+    const probeId = '00000000-0000-4000-8000-000000000004';
+    const employeeId = '00000000-0000-4000-8000-000000000005';
     const keys = await generateKeyPair('RS256');
-    const auth = pilotAuthenticator(tid, aud, oid, () => Promise.resolve(keys.publicKey))!;
+    const resolver = () => Promise.resolve(keys.publicKey);
     const sign = (overrides: JWTPayload, privateKey = keys.privateKey) =>
         new SignJWT({
             tid,
@@ -193,9 +213,35 @@ void test('Entra validation binds the delegated Office token to one tenant, API 
             .setProtectedHeader({ alg: 'RS256' })
             .setIssuedAt()
             .sign(privateKey);
-    strictEqual(await auth(await sign({})), true);
+    return { tid, aud, oid, probeId, employeeId, sign, resolver };
+}
+
+void test('Entra validation binds the delegated Office token to one tenant, API and pilot object', async () => {
+    const { tid, aud, oid, probeId, employeeId, sign, resolver } = await officeTokens();
+    const auth = pilotAuthenticator(tid, aud, oid, resolver)!;
+    strictEqual(await auth(await sign({})), 'pilot');
+    throws(() => pilotAuthenticator(tid, aud, oid, resolver, oid), /distinct/);
+    throws(() => pilotAuthenticator(tid, aud, oid, resolver, 'invalid'), /GUID/);
+    const withProbe = pilotAuthenticator(tid, aud, oid, resolver, probeId)!;
+    const probeToken = await sign({ oid: probeId, preferred_username: email });
+    strictEqual(await auth(probeToken), false);
+    strictEqual(await withProbe(probeToken), 'probe');
+    strictEqual(await withProbe(await sign({})), 'pilot');
+    const observed: string[] = [];
+    const observe = (value: string) => observed.push(value);
+    const regular = await sign({ oid: employeeId, preferred_username: email });
+    strictEqual(await withProbe(regular, observe), false);
+    strictEqual(await withProbe(probeToken, observe), 'probe');
+    strictEqual(await withProbe(await sign({}), observe), 'pilot');
+    deepStrictEqual(observed, [employeeId, probeId, oid]);
+    observed.length = 0;
+    const notPilot = await sign({ oid: aud, preferred_username: email });
+    strictEqual(await auth(notPilot), false);
+    strictEqual(await withProbe(notPilot), false);
     for (const invalid of [
-        { oid: aud, preferred_username: email },
+        { oid: undefined },
+        { oid: 42 },
+        { oid: 'invalid' },
         { tid: aud },
         { aud: oid },
         { iss: 'https://example.test' },
@@ -204,16 +250,202 @@ void test('Entra validation binds the delegated Office token to one tenant, API 
         { scp: 'no_access_as_user' },
         { ver: '1.0' },
     ]) {
-        strictEqual(await auth(await sign(invalid)), false);
+        strictEqual(await auth(await sign(invalid), observe), false);
+        strictEqual(await withProbe(await sign({ oid: probeId, ...invalid }), observe), false);
     }
-    strictEqual(await auth(await sign({}, (await generateKeyPair('RS256')).privateKey)), false);
+    const forged = await sign({}, (await generateKeyPair('RS256')).privateKey);
+    strictEqual(await auth(forged, observe), false);
+    deepStrictEqual(observed, []);
+});
+
+void test('signed activity launches update only the verified member and never expose a signature or administration', async (t) => {
+    const { tid, aud, oid, probeId, employeeId, sign, resolver } = await officeTokens();
+    const dir = mkdtempSync(join(tmpdir(), 'signature-activity-'));
+    const path = join(dir, 'pilot.sqlite');
+    const syncedAt = '2026-12-16T15:00:00.000Z';
+    const clock = () => new Date(syncedAt);
+    const employee = 'member@hagemann.sk';
+    mkdirSync(join(dir, 'activity'));
+    writeFileSync(
+        join(dir, 'roster.json'),
+        JSON.stringify({
+            groupId,
+            syncedAt,
+            memberCount: 2,
+            members: [
+                { oid, email, name: 'Pilot' },
+                { oid: probeId, email: FORMS_EMAIL, name: 'Forms' },
+                { oid: employeeId, email: employee, name: 'Member' },
+            ],
+        }),
+    );
+    const db = new SignatureStore('pilot', path, true, clock);
+    const pending = db.change(0, { action: 'import', email, input: { ...sample, source: 'web' } });
+    db.change(1, { action: 'verify', email, version: pending.accounts[0].versions[0].id });
+    db.registerEmptyForms();
+    db.close();
+    const saved = readFileSync(path);
+    const store = new SignatureStore('pilot', path, true, clock, true);
+    const writer = new MailboxDirectory(dir, 'writer', () => Date.parse(syncedAt));
+    const reader = new MailboxDirectory(dir, 'reader', () => Date.parse(syncedAt));
+    const auth = pilotAuthenticator(tid, aud, oid, resolver, probeId)!;
+    const { base } = await serve(t, store, auth, undefined, writer);
+    t.after(() => {
+        writer.close();
+        reader.close();
+        rmSync(dir, { recursive: true, force: true });
+    });
+    const activity = () => reader.present(store.dashboard()).accounts.map((a) => a.activity);
+    const blank = { automaticAt: null, manualAt: null };
+    const owner = await sign({});
+    const forms = await sign({ oid: probeId });
+    const regular = await sign({ oid: employeeId, preferred_username: email });
+    const get = (token: string, query: string, method = 'GET') =>
+        fetch(base + '/signature?' + query, {
+            method,
+            headers: { Authorization: 'Bearer ' + token },
+        });
+    const query = 'mode=activity&launch=auto&sender=' + employee;
+    strictEqual((await fetch(base + '/signature?' + query, { headers: admin })).status, 401);
+    strictEqual((await get(await sign({ oid: employeeId, tid: aud }), query)).status, 401);
+    strictEqual((await get('bad-token', query)).status, 401);
+    strictEqual((await get(regular, query, 'HEAD')).status, 400);
+    strictEqual((await get(regular, query, 'POST')).status, 404);
+    for (const malformed of [
+        query + '&sender=' + email,
+        query + '&launch=manual',
+        query + '&event=applied-new',
+        query.replace('auto', 'unknown'),
+        query.replace('launch=auto&', ''),
+        'mode=activity&launch=auto',
+    ])
+        strictEqual((await get(regular, malformed)).status, 400);
+    for (const other of [owner, forms, await sign({ oid: aud })]) {
+        strictEqual((await get(other, query)).status, 204);
+    }
+    for (const target of [email, FORMS_EMAIL]) {
+        const spoofed = query.replace(employee, target);
+        strictEqual((await get(regular, spoofed)).status, 204);
+        strictEqual((await get(regular, spoofed.replace('activity', 'new'))).status, 401);
+    }
+    for (const mode of ['new', 'reply']) {
+        strictEqual((await get(regular, query.replace('activity', mode))).status, 401);
+    }
+    strictEqual((await get(regular, 'event=applied-new')).status, 401);
+    const headers = { ...admin, Authorization: 'Bearer ' + regular };
+    strictEqual((await fetch(base + '/dashboard', { headers })).status, 404);
+    deepStrictEqual(activity(), [blank, blank, blank]);
+
+    const auto = await get(regular, query.replace(employee, employee.toUpperCase()));
+    strictEqual(auto.status, 204);
+    strictEqual(await auto.text(), '');
+    strictEqual(auto.headers.get('cache-control'), 'no-store');
+    strictEqual(auto.headers.has('x-hagemann-probe'), false);
+    deepStrictEqual(activity(), [blank, blank, { automaticAt: syncedAt, manualAt: null }]);
+    strictEqual((await get(regular, query.replace('auto', 'manual'))).status, 204);
+    const personal = await get(owner, 'mode=new&launch=auto&sender=' + email);
+    deepStrictEqual(await personal.json(), { html: sample.newHtml });
+    const probe = await get(forms, 'mode=reply&launch=manual&sender=' + FORMS_EMAIL);
+    strictEqual(probe.status, 204);
+    strictEqual(probe.headers.get('x-hagemann-probe'), 'manual');
+    deepStrictEqual(activity(), [
+        { automaticAt: syncedAt, manualAt: null },
+        { automaticAt: null, manualAt: syncedAt },
+        { automaticAt: syncedAt, manualAt: syncedAt },
+    ]);
+    deepStrictEqual(readFileSync(path), saved);
+});
+
+void test('only the forms identity and matching sender can report a launch without accessing any signature', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'signature-probe-'));
+    const path = join(dir, 'pilot.sqlite');
+    const db = new SignatureStore('pilot', path, true);
+    const pending = db.change(0, { action: 'import', email, input: { ...sample, source: 'web' } });
+    db.change(1, { action: 'verify', email, version: pending.accounts[0].versions[0].id });
+    db.close();
+    const saved = readFileSync(path);
+    const reader = new SignatureStore('pilot', path, true, undefined, true);
+    const { base } = await serve(t, reader, (token) =>
+        Promise.resolve(token === 'forms' ? 'probe' : token === 'owner' ? 'pilot' : false),
+    );
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const forms = 'formulare%40hagemann.cz';
+    const fetchAs = (token: string, query: string, method = 'GET') =>
+        fetch(base + '/signature?' + query, {
+            method,
+            headers: { Authorization: 'Bearer ' + token },
+        });
+    const query = 'sender=' + forms + '&mode=new&launch=auto';
+    for (const launch of ['auto', 'manual']) {
+        const reply = await fetchAs('forms', 'sender=' + forms + '&mode=reply&launch=' + launch);
+        strictEqual(reply.status, 204);
+        strictEqual(reply.headers.get('X-Hagemann-Probe'), launch);
+        strictEqual(await reply.text(), '');
+    }
+    for (const res of [
+        await fetchAs('owner', query),
+        await fetchAs('forms', query.replace(forms, email)),
+        await fetchAs('forms', query, 'HEAD'),
+        await fetchAs('forms', query + '&launch=manual'),
+        await fetchAs('forms', query.replace('new', 'bogus')),
+        await fetchAs('forms', 'sender=' + forms + '&mode=new'),
+    ]) {
+        strictEqual(res.status, 204);
+        strictEqual(res.headers.has('X-Hagemann-Probe'), false);
+    }
+    strictEqual((await fetchAs('forms', 'event=applied-new')).status, 401);
+    strictEqual((await fetchAs('unknown', query)).status, 401);
+    const personal = await fetchAs('owner', query.replace(forms, email));
+    strictEqual(personal.status, 200);
+    strictEqual(personal.headers.has('X-Hagemann-Probe'), false);
+    deepStrictEqual(readFileSync(path), saved);
+});
+
+void test('an assigned forms mailbox serves only PF to its own Office session and stops exactly at expiry', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'signature-forms-'));
+    const path = join(dir, 'pilot.sqlite');
+    let now = Date.parse(PF_END) - 1;
+    const clock = () => new Date(now);
+    const adminStore = new SignatureStore('pilot', path, true, clock, false, true);
+    adminStore.registerEmptyForms();
+    adminStore.change(adminStore.dashboard().revision, {
+        action: 'assign',
+        target: { email: FORMS_EMAIL },
+    });
+    adminStore.close();
+    const read = new SignatureStore('pilot', path, true, clock, true, true);
+    const { base } = await serve(t, read, (token) =>
+        Promise.resolve(token === 'forms' ? 'probe' : token === 'owner' ? 'pilot' : false),
+    );
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const query = (sender: string, mode: string, launch: string) =>
+        new URLSearchParams({ sender, mode, launch }).toString();
+    const get = (q: string, token = 'forms') =>
+        fetch(base + '/signature?' + q, { headers: { Authorization: 'Bearer ' + token } });
+    for (const mode of ['new', 'reply']) {
+        for (const launch of ['auto', 'manual']) {
+            const q = query(FORMS_EMAIL, mode, launch);
+            const response = await get(q);
+            strictEqual(response.status, 200);
+            deepStrictEqual(await response.json(), { html: PF_HTML });
+            strictEqual(response.headers.get('x-hagemann-probe'), launch);
+            strictEqual((await get(q, 'owner')).status, 204);
+            strictEqual((await get(q + '&launch=auto')).status, 204);
+            strictEqual((await get(query(PILOT_EMAIL, mode, launch))).status, 204);
+        }
+        strictEqual((await get('event=applied-' + mode)).status, 204);
+    }
+    now++;
+    for (const mode of ['new', 'reply']) {
+        strictEqual((await get(query(FORMS_EMAIL, mode, 'auto'))).status, 204);
+    }
 });
 
 void test('Office event through HTTP serves only verified pilot, once per compose, re-evaluates the deadline and does not rewrite a saved draft', async (t) => {
     let now = new Date('2027-01-09T22:59:59Z');
     const store = new SignatureStore('pilot', ':memory:', true, () => now);
     const { base, post, origin } = await serve(t, store, (token) =>
-        Promise.resolve(token === 'local-test'),
+        Promise.resolve(token === 'local-test' ? 'pilot' : false),
     );
     const signature = base + '/signature?sender=' + email + '&mode=new';
     strictEqual((await fetch(signature)).status, 401);

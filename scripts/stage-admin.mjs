@@ -58,4 +58,13 @@ writeArtifact('server/dist/admin.mjs', result.outputFiles[0].contents);
 writeArtifact('client/dist/index.html', index);
 writeArtifact('client/dist/assets/' + js, script);
 writeArtifact('client/dist/assets/' + css, styles);
+// Offline operator tool, never served by the administrator UI or the add-in.
+await build({
+    entryPoints: [join(root, 'scripts/import-directory.ts')],
+    platform: 'node',
+    target: 'node24',
+    format: 'cjs',
+    bundle: true,
+    outfile: join(stage, 'import-directory.cjs'),
+});
 console.log(relative(root, stage));

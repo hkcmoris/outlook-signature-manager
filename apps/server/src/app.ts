@@ -10,6 +10,7 @@ import { createApiRouter } from './routes/apiRouter.js';
 import { signatureRouter } from './routes/signatureRouter.js';
 import { SignatureStore } from './signatures/store.js';
 import type { Authenticate } from './signatures/identity.js';
+import type { MailboxDirectory } from './signatures/directory.js';
 
 const addinFiles = [
     '/manifest.xml',
@@ -29,6 +30,7 @@ export function createApp(
     store = new SignatureStore('demo', ':memory:'),
     authenticate?: Authenticate,
     assets = fileURLToPath(new URL('../dist/public/', import.meta.url)),
+    directory?: Pick<MailboxDirectory, 'record'>,
 ): Express {
     const app = express();
     app.disable('x-powered-by');
@@ -55,7 +57,7 @@ export function createApp(
     } else {
         app.use('/api', createApiRouter());
     }
-    app.use('/api/v1', signatureRouter(store, authenticate));
+    app.use('/api/v1', signatureRouter(store, authenticate, directory));
     app.get('/addin/icon.bmp', (req, res, next) => {
         const { size } = req.query;
         if (size === undefined) return next(); // The static asset is the 64px add-in icon.

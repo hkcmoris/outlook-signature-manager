@@ -23,7 +23,14 @@ const req = https.get('https://win-abra.hgmann.local:3187/pilot-counters', {fami
         if (!counters.test(body)) {
             throw Error('Unexpected counters');
         }
+        const auto = res.headers['x-hagemann-probe-auto'];
+        const manual = res.headers['x-hagemann-probe-manual'];
+        const hasProbes = auto !== undefined || manual !== undefined;
+        if (hasProbes && ![auto, manual].every(value => typeof value === 'string' && /^\d{1,19}$/.test(value))) {
+            throw Error('Unexpected probe counters');
+        }
         console.log(body);
+        if (hasProbes) console.log('probe-auto=' + auto + ' probe-manual=' + manual);
     });
 });
 req.setTimeout(5000, () => req.destroy(new Error('Timeout')));

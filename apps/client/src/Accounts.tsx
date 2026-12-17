@@ -5,30 +5,41 @@ import {
     type Mode,
     type SignatureVersion,
 } from '@outlook-signature-manager/shared';
-import { Icon, prague, sources, Status, statuses } from './ui.js';
+import { backupState, Icon, prague, sources, Status, statuses } from './ui.js';
+import { ActivityBadge, activityState, type ActivityFilter } from './Directory.js';
 
 interface AccountListProps {
     accounts: Account[];
     selected: Account;
     select: (account: Account) => void;
+    activityFilter?: ActivityFilter;
 }
 
-export function AccountList({ accounts, selected, select }: AccountListProps) {
+export function AccountList({ accounts, selected, select, activityFilter }: AccountListProps) {
     const [query, setQuery] = useState('');
     const [filter, setFilter] = useState('');
-    const filtered = accounts.filter((account) => {
+    const subset =
+        activityFilter && activityFilter !== 'all'
+            ? accounts.filter((account) => activityState(account) === activityFilter)
+            : accounts;
+    const filtered = subset.filter((account) => {
         const text = [account.name, account.email, account.group].join(' ').toLowerCase();
         const matches =
-            filter === 'conflict' ? account.conflict : !filter || account.status === filter;
+            filter === 'conflict' ? account.conflict : !filter || backupState(account) === filter;
         return matches && text.includes(query.trim().toLowerCase());
     });
 
     return (
         <aside className="panel directory">
             <div className="space-y-4 p-5">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                     <h2>
-                        Zaměstnanci <span className="muted">{accounts.length}</span>
+                        Schránky{' '}
+                        <span className="muted">
+                            {filtered.length === accounts.length
+                                ? accounts.length
+                                : filtered.length + ' z ' + accounts.length}
+                        </span>
                     </h2>
                     <select
                         className="status-filter"
@@ -36,13 +47,19 @@ export function AccountList({ accounts, selected, select }: AccountListProps) {
                         value={filter}
                         onChange={(event) => setFilter(event.target.value)}
                     >
-                        <option value="">Všechny stavy</option>
-                        {Object.entries(statuses).map(([key, text]) => (
-                            <option key={key} value={key}>
-                                {text} ({accounts.filter((a) => a.status === key).length})
-                            </option>
-                        ))}
-                        {accounts.some((a) => a.conflict) && (
+                        <option value="">
+                            {activityFilter ? 'Stav podpisu' : 'Všechny stavy'}
+                        </option>
+                        {Object.entries(statuses).map(([key, text]) => {
+                            const count = subset.filter((a) => backupState(a) === key).length;
+                            if (key === 'unavailable' && !count && filter !== key) return null;
+                            return (
+                                <option key={key} value={key}>
+                                    {text} ({count})
+                                </option>
+                            );
+                        })}
+                        {(filter === 'conflict' || subset.some((a) => a.conflict)) && (
                             <option value="conflict">Konflikt</option>
                         )}
                     </select>
@@ -58,31 +75,144 @@ export function AccountList({ accounts, selected, select }: AccountListProps) {
                     />
                 </label>
             </div>
+            {!filtered.includes(selected) && filtered.length > 0 && (
+                <p className="muted px-5 pb-3">Vybraná schránka je mimo filtr.</p>
+            )}
             <div className="roster">
                 {filtered.map((account) => (
                     <button
                         type="button"
-                        className="employee"
+                        className={activityFilter ? 'employee tracked' : 'employee'}
                         key={account.email}
+                        title={account.name + ' · ' + account.email}
                         onClick={() => select(account)}
                         aria-pressed={account.email === selected.email}
                     >
-                        <span className="avatar" aria-hidden="true">
-                            {account.name
-                                .split(' ')
-                                .map((word) => word[0])
-                                .slice(0, 2)}
-                        </span>
+                        {!activityFilter && (
+                            <span className="avatar" aria-hidden="true">
+                                {account.name
+                                    .split(' ')
+                                    .map((word) => word[0])
+                                    .slice(0, 2)}
+                            </span>
+                        )}
                         <span className="min-w-0">
-                            <strong>{account.name}</strong>
+                            <strong className="block truncate">{account.name}</strong>
                             <span className="muted block truncate">{account.email}</span>
                         </span>
-                        <Status account={account} />
+                        {activityFilter ? (
+                            <span className="activity-labels">
+                                <ActivityBadge account={account} />
+                                <span className="muted">
+                                    Záloha ·{' '}
+                                    {account.conflict ? 'Konflikt' : statuses[backupState(account)]}
+                                </span>
+                            </span>
+                        ) : (
+                            <Status account={account} />
+                        )}
                     </button>
                 ))}
                 {!filtered.length && <p className="muted px-5 py-8">Nenalezen žádný účet.</p>}
             </div>
         </aside>
+    );
+}
+
+interface ActivationDetailsProps {
+    account: Account;
+    active: boolean;
+    busy: boolean;
+    refresh: () => void;
+}
+
+export function ActivationDetails({ account, active, busy, refresh }: ActivationDetailsProps) {
+    const { activation, verifiedId, baselineId, versions } = account;
+    if (activation === undefined) return null;
+    const version = versions.find((item) => item.id === verifiedId);
+    const verifiedAt = version?.verifiedAt;
+    const verifiedEmpty =
+        account.status === 'verified' &&
+        verifiedAt &&
+        version.newHtml === null &&
+        version.replyHtml === null &&
+        version.newPreview === null &&
+        version.replyPreview === null;
+
+    return (
+        <section className="mt-5 space-y-4 text-sm">
+            {verifiedEmpty ? (
+                <>
+                    <p className="metadata">
+                        <strong>
+                            Verze {versions.indexOf(version) + 1} · {version.name}
+                        </strong>
+                        {' · '}
+                        {sources[version.source]} · Ověřeno {prague(verifiedAt)}
+                    </p>
+                    <p className="notice">
+                        <strong>
+                            Nové zprávy, odpovědi a přeposlání jsou bez osobního podpisu.
+                        </strong>{' '}
+                        {!active
+                            ? 'Kampaň skončila. Doplněk už nic nevkládá.'
+                            : baselineId
+                              ? 'Je přiřazený pouze obrázek PF. Po skončení kampaně doplněk opět nic nevloží.'
+                              : 'PF zatím není přiřazené. Po přiřazení doplněk vkládá pouze obrázek PF do konce kampaně.'}
+                    </p>
+                    {active && (
+                        <div>
+                            <h3 className="font-semibold">Náhled samotného PF</h3>
+                            <p className="muted">Vložení do zprávy ověřte v Outlooku.</p>
+                            <div className="preview">
+                                <SignatureFrame html="" showPF />
+                            </div>
+                        </div>
+                    )}
+                </>
+            ) : (
+                <p className="notice">
+                    <strong>Test připojení doplňku.</strong> Schránka zatím nemá ověřené nastavení
+                    podpisu. Doplněk při psaní nevkládá podpis ani PF.
+                </p>
+            )}
+            <div aria-live="polite">
+                {activation === null ? (
+                    <p className="warning">Údaje o spuštění jsou dočasně nedostupné.</p>
+                ) : (
+                    <>
+                        <h3 className="font-semibold">
+                            {activation.automatic > 0
+                                ? 'Server zaznamenal automatické spuštění.'
+                                : 'Server zatím nezaznamenal automatické spuštění.'}
+                        </h3>
+                        <p className="muted mt-1">Požadavky od posledního spuštění služby</p>
+                        <dl className="mt-2 flex flex-wrap gap-x-10 gap-y-2">
+                            <div>
+                                <dt>Automaticky</dt>
+                                <dd className="text-2xl font-semibold tabular-nums">
+                                    {activation.automatic}
+                                </dd>
+                            </div>
+                            <div>
+                                <dt>Ručně</dt>
+                                <dd className="text-2xl font-semibold tabular-nums">
+                                    {activation.manual}
+                                </dd>
+                            </div>
+                        </dl>
+                    </>
+                )}
+            </div>
+            <p>
+                V Outlooku v této schránce otevřete novou zprávu bez příjemců. Zprávu neodesílejte.
+                Po několika sekundách obnovte přehled.
+            </p>
+            <button type="button" className="secondary" disabled={busy} onClick={refresh}>
+                <Icon name="refresh" />
+                Obnovit přehled
+            </button>
+        </section>
     );
 }
 
@@ -125,6 +255,7 @@ interface PreviewProps {
     version: SignatureVersion;
     initialPF: boolean;
     allowPF: boolean;
+    directoryOnly?: boolean;
 }
 
 // Only the server-generated projection enters the frame. Never render the archived source directly.
@@ -133,10 +264,23 @@ const frame =
     "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src https: data:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'\">" +
     '<style>body{margin:0;font:15px/1.5 Calibri,sans-serif;color:#142646}img{max-width:100%;height:auto} [data-hagemann-pf]{margin-top:16px}</style><body inert>';
 
-export function Preview({ version, initialPF, allowPF }: PreviewProps) {
+function SignatureFrame({ html, showPF }: { html: string; showPF: boolean }) {
+    return (
+        <iframe
+            sandbox=""
+            tabIndex={-1}
+            referrerPolicy="no-referrer"
+            title={html ? 'Náhled podpisu' : 'Náhled samotného PF'}
+            srcDoc={frame + html + (showPF ? PF_HTML : '')}
+            className={html ? (showPF ? 'with-pf' : '') : 'pf-only'}
+        />
+    );
+}
+
+export function Preview({ version, initialPF, allowPF, directoryOnly }: PreviewProps) {
     const [mode, setMode] = useState<Mode>(version.newPreview ? 'new' : 'reply');
     const [requestedPF, setShowPF] = useState(initialPF);
-    const showPF = allowPF && requestedPF;
+    const showPF = !directoryOnly && allowPF && requestedPF;
     const html = mode === 'new' ? version.newPreview : version.replyPreview;
 
     return (
@@ -160,28 +304,23 @@ export function Preview({ version, initialPF, allowPF }: PreviewProps) {
                         Odpověď / přeposlání
                     </button>
                 </div>
-                <button
-                    type="button"
-                    className="toggle"
-                    role="switch"
-                    disabled={!html || !allowPF}
-                    aria-checked={showPF && !!html}
-                    onClick={() => setShowPF(!showPF)}
-                >
-                    Náhled s PF
-                    <span />
-                </button>
+                {!directoryOnly && (
+                    <button
+                        type="button"
+                        className="toggle"
+                        role="switch"
+                        disabled={!html || !allowPF}
+                        aria-checked={showPF && !!html}
+                        onClick={() => setShowPF(!showPF)}
+                    >
+                        Náhled s PF
+                        <span />
+                    </button>
+                )}
             </div>
             <div className="preview">
                 {html ? (
-                    <iframe
-                        sandbox=""
-                        tabIndex={-1}
-                        referrerPolicy="no-referrer"
-                        title="Náhled podpisu"
-                        srcDoc={frame + html + (showPF ? PF_HTML : '')}
-                        className={showPF ? 'with-pf' : ''}
-                    />
+                    <SignatureFrame html={html} showPF={showPF} />
                 ) : (
                     <p className="muted py-12 text-center">
                         Pro tento typ zprávy je podpis vypnutý.

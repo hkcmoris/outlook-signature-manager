@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import {
+    FORMS_EMAIL,
     PF_END,
     PF_HTML,
     PILOT_EMAIL,
@@ -166,6 +167,191 @@ void test('no campaign without Exchange clearance, disabled reply never gets a P
     const ready = reviewed(isolated, { ...input, replyHtml: null });
     isolated.change(ready.revision, { action: 'assign', target });
     strictEqual(isolated.signature(email, 'reply'), null);
+});
+
+const formsTarget = { email: FORMS_EMAIL };
+
+void test('only a writable pilot can provision the single, locked, verified empty original', (t) => {
+    const demo = new SignatureStore('demo', ':memory:', false, before, false, true);
+    const store = new SignatureStore('pilot', ':memory:', true, before);
+    t.after(() => {
+        demo.close();
+        store.close();
+    });
+    throws(() => demo.registerEmptyForms(), { status: 403 });
+    strictEqual(demo.signature(FORMS_EMAIL, 'new'), null);
+    const prior = reviewed(store);
+    store.registerEmptyForms();
+    const state = store.dashboard();
+    strictEqual(state.revision, prior.revision + 1);
+    strictEqual(state.accounts.length, 2);
+    deepStrictEqual(state.accounts[0], prior.accounts[0]);
+    const forms = state.accounts[1];
+    strictEqual(forms.email, FORMS_EMAIL);
+    strictEqual(forms.name, 'Formuláře HAGEMANN');
+    strictEqual(forms.group, 'Web');
+    strictEqual(forms.status, 'verified');
+    strictEqual(forms.eligible, false);
+    strictEqual(forms.baselineId, null);
+    strictEqual(forms.versions.length, 1);
+    const [backup] = forms.versions;
+    strictEqual(forms.verifiedId, backup.id);
+    strictEqual(backup.source, 'new-outlook');
+    strictEqual(backup.name, 'Bez podpisu');
+    strictEqual(backup.createdAt, before().toISOString());
+    strictEqual(backup.verifiedAt, backup.createdAt);
+    strictEqual(backup.newHtml, null);
+    strictEqual(backup.replyHtml, null);
+    strictEqual(backup.newPreview, null);
+    strictEqual(backup.replyPreview, null);
+    throws(() => store.change(state.revision, { action: 'assign', target: formsTarget }), {
+        status: 409,
+    });
+    for (const source of ['web', 'edit'] as const) {
+        throws(
+            () =>
+                store.change(state.revision, {
+                    action: 'import',
+                    email: FORMS_EMAIL,
+                    input: { ...input, source },
+                }),
+            { status: 403 },
+        );
+    }
+    throws(
+        () =>
+            store.change(state.revision, {
+                action: 'verify',
+                email: FORMS_EMAIL,
+                version: backup.id,
+            }),
+        { status: 403 },
+    );
+    store.registerEmptyForms();
+    deepStrictEqual(store.dashboard(), state);
+});
+
+void test('forms-only clearance serves PF in both modes until restoration or expiry', (t) => {
+    let now = before();
+    const store = new SignatureStore('pilot', ':memory:', false, () => now, false, true);
+    t.after(() => store.close());
+    const pilot = reviewed(store);
+    strictEqual(pilot.accounts[0].eligible, false);
+    strictEqual(store.signature(FORMS_EMAIL, 'new'), null);
+    store.registerEmptyForms();
+    const state = store.dashboard();
+    strictEqual(state.accounts[1].eligible, true);
+    throws(() => store.change(state.revision, { action: 'assign', target }), { status: 409 });
+    const expectForms = (expected: string | null) => {
+        strictEqual(store.signature(FORMS_EMAIL, 'new'), expected);
+        strictEqual(store.signature(FORMS_EMAIL, 'reply'), expected);
+        strictEqual(store.signature(email, 'new'), input.newHtml);
+        strictEqual(store.signature(email, 'reply'), input.replyHtml);
+    };
+    expectForms(null);
+    for (const restore of [formsTarget, { group: 'Web' }]) {
+        const assigned = store.change(store.dashboard().revision, {
+            action: 'assign',
+            target: formsTarget,
+        });
+        strictEqual(assigned.accounts[1].baselineId, state.accounts[1].verifiedId);
+        store.registerEmptyForms();
+        deepStrictEqual(store.dashboard(), assigned);
+        expectForms(PF_HTML);
+        store.change(assigned.revision, { action: 'restore', target: restore });
+        expectForms(null);
+    }
+    store.change(store.dashboard().revision, { action: 'assign', target: formsTarget });
+    now = new Date(PF_END);
+    expectForms(null);
+    const ended = store.dashboard();
+    strictEqual(ended.campaign.endedAt, PF_END);
+    strictEqual(ended.accounts[1].baselineId, null);
+    deepStrictEqual(ended.accounts[1].versions, state.accounts[1].versions);
+    now = before();
+    expectForms(null);
+    throws(() => store.change(ended.revision, { action: 'assign', target: formsTarget }), {
+        status: 409,
+    });
+});
+
+void test('read-only pilot gates active signatures independently and honors expiration and manual end', (t) => {
+    const temp = mkdtempSync(join(tmpdir(), 'signatures-forms-'));
+    const path = join(temp, 'test.sqlite');
+    const store = new SignatureStore('pilot', path, true, before, false, true);
+    let now = before();
+    const pilot = new SignatureStore('pilot', path, true, before, true);
+    const forms = new SignatureStore('pilot', path, false, () => now, true, true);
+    t.after(() => {
+        forms.close();
+        pilot.close();
+        store.close();
+        rmSync(temp, { recursive: true, force: true });
+    });
+    throws(() => forms.registerEmptyForms(), { status: 403 });
+    store.registerEmptyForms();
+    const ready = reviewed(store);
+    const assigned = store.change(ready.revision, { action: 'assign', target });
+    const both = store.change(assigned.revision, { action: 'assign', target: formsTarget });
+    strictEqual(pilot.signature(email, 'new'), input.newHtml + PF_HTML);
+    strictEqual(pilot.signature(FORMS_EMAIL, 'new'), null);
+    strictEqual(forms.signature(email, 'new'), input.newHtml);
+    strictEqual(forms.signature(FORMS_EMAIL, 'new'), PF_HTML);
+    now = new Date(PF_END);
+    strictEqual(forms.signature(FORMS_EMAIL, 'reply'), null);
+    deepStrictEqual(store.dashboard(), both);
+    now = before();
+    store.change(both.revision, { action: 'end' });
+    strictEqual(forms.signature(FORMS_EMAIL, 'reply'), null);
+    strictEqual(pilot.signature(email, 'new'), input.newHtml);
+});
+
+void test('failed registration rolls back and modified or unreviewed originals are never reapproved', (t) => {
+    const temp = mkdtempSync(join(tmpdir(), 'signatures-forms-'));
+    const path = join(temp, 'test.sqlite');
+    const store = new SignatureStore('pilot', path, false, before, false, true);
+    const db = new DatabaseSync(path);
+    t.after(() => {
+        db.close();
+        store.close();
+        rmSync(temp, { recursive: true, force: true });
+    });
+    const initial = store.dashboard();
+    db.exec(
+        "CREATE TRIGGER reject_review BEFORE INSERT ON reviews BEGIN SELECT RAISE(ABORT,'Test failure'); END",
+    );
+    throws(() => store.registerEmptyForms(), /Test failure/);
+    deepStrictEqual(store.dashboard(), initial);
+    db.exec('DROP TRIGGER reject_review');
+    db.prepare("INSERT INTO accounts VALUES (?, 'Other', 'Web', NULL, NULL)").run(
+        FORMS_EMAIL.toUpperCase(),
+    );
+    throws(() => store.registerEmptyForms(), { status: 409 });
+    db.prepare('DELETE FROM accounts WHERE email=?').run(FORMS_EMAIL.toUpperCase());
+    deepStrictEqual(store.dashboard(), initial);
+    store.registerEmptyForms();
+    const assigned = store.change(1, { action: 'assign', target: formsTarget });
+    const id = assigned.accounts[1].verifiedId!;
+    throws(
+        () => db.prepare("UPDATE versions SET original='changed' WHERE id=?").run(id),
+        /Immutable/,
+    );
+    throws(() => db.prepare('DELETE FROM versions WHERE id=?').run(id), /Immutable/);
+    const reject = () => {
+        throws(() => store.registerEmptyForms(), { status: 409 });
+        strictEqual(store.dashboard().revision, assigned.revision);
+        strictEqual(store.signature(FORMS_EMAIL, 'new'), null);
+        strictEqual(store.signature(FORMS_EMAIL, 'reply'), null);
+    };
+    db.prepare("UPDATE accounts SET team='Other' WHERE email=?").run(FORMS_EMAIL);
+    reject();
+    db.prepare("UPDATE accounts SET team='Web', baselineId='conflict' WHERE email=?").run(
+        FORMS_EMAIL,
+    );
+    reject();
+    db.prepare('UPDATE accounts SET baselineId=verifiedId WHERE email=?').run(FORMS_EMAIL);
+    db.prepare('DELETE FROM reviews WHERE id=?').run(id);
+    reject();
 });
 
 void test('raw backup is preserved while preview and Office receive only approved safe HTML', (t) => {

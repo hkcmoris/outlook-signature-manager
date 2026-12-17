@@ -2,9 +2,11 @@
 
 MVP pro Microsoft 365 spravuje ověřené osobní podpisy a samostatnou kampaň PF 2027. Doplněk Office.js při psaní nastaví celý podpis včetně případného PF. Server nemění nastavení schránky. Bez ověřené zálohy doplněk do zprávy nezasáhne.
 
-**[Výsledky pilotu a meze ověření](docs/pilot.md)** · [Import OM](docs/import-classic.md) · [Pravidlo Exchange](docs/exchange.md) · [Nasazení doplňku a testovací matice](docs/outlook-addin.md)
+**[Výsledky ostrého pilotu a meze ověření](docs/windows-pilot.md)** · [Výchozí stav a záloha](docs/pilot.md) · [Import OM](docs/import-classic.md) · [Pravidlo Exchange](docs/exchange.md) · [Nasazení doplňku a testovací matice](docs/outlook-addin.md)
 
 **[Interní správa podpisů](https://outlook.hgmann.local/)** používá Microsoft Entra ID a účet `admin@hagemann.cz`. [Stav doplňku](https://outlook.hgmann.local/status) zůstává dostupný bez přihlášení. Viz [instalace a zabezpečení administrace](docs/admin.md) a [pilot na WIN-ABRA a TERMINAL2016](docs/windows-pilot.md).
+
+Hostovaná administrace [synchronizuje členy skupiny Podpisy HAGEMANN](docs/admin.md#synchronizace-skupiny-a-aktivace) po 15 minutách. Přehled po minutě obnovuje poslední ověřená automatická a ruční spuštění doplňku. Členové bez zálohy jsou jen ke čtení.
 
 ## Spuštění na místním počítači
 
@@ -29,13 +31,13 @@ $env:PF_EXCHANGE_CLEARED = 'false'
 npm start
 ```
 
-Pilot umožňuje pouze `ondrej.moravec@hagemann.cz`. Bez kompletní konfigurace Entra vrací rozhraní doplňku HTTP 204. Kontrola a náhled zůstávají dostupné. Změny prostředí lze také uložit do místního `.env` podle [vzoru](.env.example). Po změně restartujte server.
+Místní pilot umožňuje pouze `ondrej.moravec@hagemann.cz`. Hostovaná správa navíc eviduje [ověřený prázdný podpis formulářů](docs/windows-pilot.md#zkouška-aktivace-pro-formuláře). Bez kompletní konfigurace Entra vrací místní rozhraní doplňku HTTP 204. Kontrola a náhled zůstávají dostupné. Změny prostředí lze také uložit do místního `.env` podle [vzoru](.env.example). Po změně restartujte server.
 
 1. Porovnejte výchozí podpisy pro nové zprávy a odpovědi v používaných klientech. Před větší úpravou nejprve uložte výchozí verzi.
 2. V administraci zvolte **Importovat**. Vložte obsah z editoru Outlooku nebo načtěte HTML. U místního souboru vyberte i jeho PNG, JPG či GIF. Odkazy na lokální obrázky se převedou na vložená data. Místní export OM lze zálohovat a jednou importovat také přes `npm run import:classic`. [Popis zálohy](docs/import-classic.md) uvádí omezení na konkrétní kódování i účet.
 3. Zvolte zdroj, název a druhou variantu. Může být shodná, samostatná nebo vypnutá. Uložte, zkontrolujte náhled obou variant včetně odkazů a obrázků a potvrďte ověření. Přepínač náhledu s PF nic nenasazuje. Úpravy i kopie starších verzí vždy čekají na nové ověření.
 4. S běžícím místním pilotem na portu 3000 spusťte v druhém terminálu `npm run pilot:rehearse`. Skript zkontroluje ověřený podpis na kopii v paměti před expirací a při ní. Používá simulovanou položku Office.js. Neodesílá e-mail a neposouvá systémový čas.
-5. Pro skutečné nasazení postupujte podle [registrace a testů](docs/outlook-addin.md) a [oddělení od Exchange](docs/exchange.md). Další zaměstnance lze zahrnout až po výslovném schválení výsledku pilotu. Skupiny v MVP jsou místní, synchronizace adresáře Entra není zapnutá.
+5. Pro skutečné nasazení postupujte podle [registrace a testů](docs/outlook-addin.md) a [oddělení od Exchange](docs/exchange.md). Pro další zaměstnance je schválena [distribuce bez změny podpisů](docs/windows-pilot.md#distribuce-doplňku-bez-změny-podpisů) a evidence spuštění. Skupiny pro kampaně jsou místní a členství ve skupině doplňku samo PF nezapíná.
 
 ## Kampaň a návrat
 
@@ -63,6 +65,9 @@ Server uchovává přijaté HTML a zvlášť bezpečný náhled. Při importu p�
 | `ADDIN_CLIENT_ID` | ID aplikace Entra při sestavení manifestu a ověřování tokenu |
 | `ADDIN_TENANT_ID` | ID tenantu HAGEMANN |
 | `ADDIN_PILOT_OID` | ID objektu konkrétního pilotního uživatele v tomto tenantu |
+| `ADDIN_PROBE_OID` | ID objektu formulářů. V režimu `ADDIN_ONLY` umožní měřit spuštění pro tento účet. Samo o sobě nezapne PF. |
+| `ADMIN_FORMS_PILOT` | Pouze hostovaná správa. Pro schválenou schránku formulářů po kontrole obou prázdných variant v Outlooku jednorázově uloží ověřený stav bez podpisu a zobrazí počty spuštění. Výchozí hodnota je `false`. |
+| `PF_FORMS_EXCHANGE_CLEARED` | Nezávislé povolení samotného PF pro tuto schránku. Výchozí hodnota je `false`. Zapnout v obou službách až po ověření doplňku a vyloučení překryvu. Vyžaduje také přiřazení v kampani. |
 
 ID zadávejte jako GUID malými písmeny. Server ověřuje [podpis a identitu v tokenu Entra](https://learn.microsoft.com/en-us/entra/identity-platform/claims-validation) včetně vydavatele, cíle, času, tenantu, objektu uživatele, klienta Office a rozsahu `access_as_user`. Adresa odesílatele musí navíc odpovídat pilotu. Graph, tajný klíč aplikace a oprávnění ke čtení všech schránek nejsou potřeba.
 

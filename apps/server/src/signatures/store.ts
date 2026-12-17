@@ -4,6 +4,7 @@ import { join, relative, isAbsolute, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import {
+    FORMS_EMAIL,
     PF_END,
     PF_HTML,
     PILOT_EMAIL,
@@ -33,6 +34,37 @@ interface Settings {
 }
 
 type Row = Pick<Account, 'email' | 'name' | 'group' | 'verifiedId' | 'baselineId'>;
+type StoredAccount = Row & Pick<Account, 'versions'>;
+
+const formsName = 'Formuláře HAGEMANN';
+const formsGroup = 'Web';
+const formsOriginal: SignatureInput = {
+    source: 'new-outlook',
+    name: 'Bez podpisu',
+    newHtml: null,
+    replyHtml: null,
+};
+
+function verifiedEmptyForms(account: StoredAccount): boolean {
+    const [version] = account.versions;
+    return (
+        account.email === FORMS_EMAIL &&
+        account.name === formsName &&
+        account.group === formsGroup &&
+        account.versions.length === 1 &&
+        !!account.verifiedId &&
+        version.id === account.verifiedId &&
+        (account.baselineId === null || account.baselineId === version.id) &&
+        !!version.verifiedAt &&
+        version.verifiedAt === version.createdAt &&
+        version.name === formsOriginal.name &&
+        version.source === formsOriginal.source &&
+        version.newHtml === null &&
+        version.replyHtml === null &&
+        version.newPreview === null &&
+        version.replyPreview === null
+    );
+}
 
 export type Change =
     | { action: 'import'; email: string; input: SignatureInput }
@@ -50,6 +82,7 @@ export class SignatureStore {
         private readonly exchangeCleared = false,
         private readonly clock: () => Date = () => new Date(),
         readonly addinOnly = false,
+        private readonly formsCleared = false,
     ) {
         if (addinOnly && mode !== 'pilot')
             throw new Error('Add-in server requires a pilot database.');
@@ -158,6 +191,58 @@ export class SignatureStore {
         this.db.prepare('UPDATE accounts SET verifiedId=? WHERE email=?').run(id, email);
     }
 
+    // Called explicitly after checking both empty variants in Outlook. This
+    // exception is never available to the regular signature import workflow.
+    registerEmptyForms(): void {
+        if (this.mode !== 'pilot' || this.addinOnly)
+            throw new Problem(403, 'Registrace vyžaduje zapisovatelnou pilotní databázi.');
+        this.transaction(() => {
+            const existing = this.accounts().filter(
+                (account) => account.email.toLowerCase() === FORMS_EMAIL,
+            );
+            if (existing.length) {
+                if (existing.length !== 1 || !verifiedEmptyForms(existing[0]))
+                    throw new Problem(409, 'Původní stav účtu Formuláře nelze potvrdit.');
+                return;
+            }
+            const now = this.clock().toISOString();
+            this.db
+                .prepare('INSERT INTO accounts VALUES (?,?,?,NULL,NULL)')
+                .run(FORMS_EMAIL, formsName, formsGroup);
+            const id = this.add(FORMS_EMAIL, formsOriginal, now);
+            this.verify(FORMS_EMAIL, id, now);
+            this.db.exec('UPDATE settings SET revision=revision+1');
+        });
+    }
+
+    private accounts(): StoredAccount[] {
+        const rows = this.db
+            .prepare(
+                'SELECT email,name,team AS "group",verifiedId,baselineId FROM accounts ORDER BY rowid',
+            )
+            .all() as unknown as Row[];
+        const versions = this.db.prepare(
+            'SELECT id,original,verifiedAt FROM versions LEFT JOIN reviews USING(id) WHERE email=? ORDER BY versions.rowid',
+        );
+        return rows.map((row) => {
+            const history = versions.all(row.email).map((value): SignatureVersion => {
+                const record = JSON.parse(String(value.original)) as Original;
+                if (value.id !== record.id || digest(row.email, record) !== record.digest)
+                    throw new Error('Signature integrity check failed');
+                return { ...record, verifiedAt: value.verifiedAt as string | null };
+            });
+            return { ...row, versions: history };
+        });
+    }
+
+    private campaignAllowed(account: StoredAccount): boolean {
+        if (account.email === FORMS_EMAIL)
+            return this.mode === 'pilot' && this.formsCleared && verifiedEmptyForms(account);
+        return this.mode === 'demo'
+            ? account.email !== PILOT_EMAIL
+            : account.email === PILOT_EMAIL && this.exchangeCleared;
+    }
+
     private snapshot(now: string): Dashboard {
         const settings = this.db
             .prepare('SELECT mode, revision, endedAt FROM settings')
@@ -170,34 +255,15 @@ export class SignatureStore {
             }
             settings.endedAt = PF_END;
         }
-        const rows = this.db
-            .prepare(
-                'SELECT email,name,team AS "group",verifiedId,baselineId FROM accounts ORDER BY rowid',
-            )
-            .all() as unknown as Row[];
-        const versions = this.db.prepare(
-            'SELECT original,verifiedAt FROM versions LEFT JOIN reviews USING(id) WHERE email=? ORDER BY versions.rowid',
-        );
-        const accounts = rows.map((row): Account => {
-            const history = versions.all(row.email).map((value): SignatureVersion => {
-                const record = JSON.parse(String(value.original)) as Original;
-                if (digest(row.email, record) !== record.digest)
-                    throw new Error('Signature integrity check failed');
-                return { ...record, verifiedAt: value.verifiedAt as string | null };
-            });
-            const last = history.at(-1);
+        const accounts = this.accounts().map((row): Account => {
+            const last = row.versions.at(-1);
             const status = !last ? 'missing' : last.verifiedAt ? 'verified' : 'pending';
-            const allowed =
-                this.mode === 'demo'
-                    ? row.email !== PILOT_EMAIL
-                    : row.email === PILOT_EMAIL && this.exchangeCleared;
             return {
                 ...row,
-                versions: history,
                 status,
                 conflict: !!row.baselineId && row.baselineId !== row.verifiedId,
                 eligible:
-                    allowed &&
+                    this.campaignAllowed(row) &&
                     status === 'verified' &&
                     !!row.verifiedId &&
                     !row.baselineId &&
@@ -225,6 +291,10 @@ export class SignatureStore {
         const state = this.dashboard();
         const account = state.accounts.find((a) => a.email === email);
         if (!account || !account.verifiedId) return null;
+        if (email === FORMS_EMAIL)
+            return state.campaign.active && account.baselineId && this.campaignAllowed(account)
+                ? PF_HTML
+                : null;
         const id = account.baselineId ?? account.verifiedId;
         const version = account.versions.find((v) => v.id === id && v.verifiedAt);
         if (!version) return null;
@@ -291,6 +361,8 @@ export class SignatureStore {
                 const account = state.accounts.find((a) => a.email === change.email);
                 if (!account) throw new Problem(404, 'Účet neexistuje.');
                 const { email } = account;
+                if (email === FORMS_EMAIL)
+                    throw new Problem(403, 'Ověřený prázdný podpis účtu Formuláře nelze měnit.');
                 if (this.mode === 'demo' && email === PILOT_EMAIL)
                     throw new Problem(403, 'Pilotní účet je v ukázce uzamčený.');
                 if (change.action === 'import') this.add(email, change.input, now);

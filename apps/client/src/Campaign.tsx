@@ -3,9 +3,13 @@ import { PILOT_EMAIL, type Account, type Dashboard } from '@outlook-signature-ma
 import { Icon, prague } from './ui.js';
 
 export function CampaignBanner({ data, manage }: { data: Dashboard; manage: () => void }) {
-    const { campaign, accounts } = data;
+    const { campaign } = data;
+    const accounts = data.accounts.filter((account) => !account.directoryOnly);
     const assigned = accounts.filter((account) => account.baselineId).length;
-    const blocked = data.mode === 'pilot' && !campaign.exchangeCleared;
+    const blocked =
+        data.mode === 'pilot' &&
+        !campaign.exchangeCleared &&
+        !accounts.some((a) => a.activation !== undefined && (a.eligible || a.baselineId));
 
     return (
         <section className="campaign flex flex-wrap items-center gap-x-8 gap-y-4">
@@ -32,6 +36,7 @@ export function CampaignBanner({ data, manage }: { data: Dashboard; manage: () =
                     <Icon name="people" />
                     {campaign.active ? 'Přiřazeno' : 'Čeká na vyřešení'} {assigned} z{' '}
                     {accounts.length}
+                    {data.directory && ' spravovaných schránek'}
                 </span>
             </div>
             <button type="button" className="secondary sm:ml-auto" onClick={manage}>
@@ -43,12 +48,18 @@ export function CampaignBanner({ data, manage }: { data: Dashboard; manage: () =
 }
 
 export function assignmentBlock(account: Account, data: Dashboard): string {
+    if (account.directoryOnly)
+        return account.versions.length
+            ? 'Doplněk pro tuto schránku PF nevkládá.'
+            : 'Pouze sledování spuštění doplňku.';
     if (!data.campaign.active) return 'Kampaň skončila.';
     if (account.conflict) return 'Nejdřív vyřešte konflikt verzí.';
     if (account.baselineId) return 'PF je už přiřazené.';
     if (data.mode === 'demo' && account.email === PILOT_EMAIL)
         return 'Pilotní účet je v ukázce uzamčený.';
     if (account.status !== 'verified') return 'Chybí ověřená záloha aktuální verze.';
+    if (account.activation !== undefined)
+        return account.eligible ? '' : 'Čeká na ověření doplňku a pravidla Exchange.';
     if (data.mode === 'pilot' && !data.campaign.exchangeCleared)
         return 'Čeká se na kontrolu pravidla Exchange.';
     if (!account.eligible) return 'Účet nelze do kampaně zařadit.';
@@ -62,10 +73,11 @@ interface CampaignManagerProps {
 }
 
 export function CampaignManager({ data, busy, apply }: CampaignManagerProps) {
-    const groups = [...new Set(data.accounts.map((account) => account.group))];
+    const accounts = data.accounts.filter((account) => !account.directoryOnly);
+    const groups = [...new Set(accounts.map((account) => account.group))];
     const [group, setGroup] = useState(groups[0]);
     const [ending, setEnding] = useState(false);
-    const members = data.accounts.filter((account) => account.group === group);
+    const members = accounts.filter((account) => account.group === group);
     const assignable = members.filter((account) => !assignmentBlock(account, data)).length;
     const restorable = members.filter((account) => account.baselineId && !account.conflict).length;
     const { active, endedAt, endsAt } = data.campaign;
@@ -73,15 +85,16 @@ export function CampaignManager({ data, busy, apply }: CampaignManagerProps) {
     return (
         <fieldset className="space-y-5" disabled={busy}>
             <p>
-                {active ? 'Automatický konec' : 'Ukončeno'} {prague(endedAt ?? endsAt)} (Praha). PF
-                se přidává pod podpis pro interní i externí příjemce.
+                {active ? 'Automatický konec' : 'Ukončeno'} {prague(endedAt ?? endsAt)} (Praha).
+                Kampaň zahrnuje interní i externí příjemce.
             </p>
             {data.mode === 'demo' ? (
                 <p className="notice">
                     Ukázkové účty slouží jen k místnímu testování. Pilotní účet je uzamčený.
                 </p>
             ) : (
-                !data.campaign.exchangeCleared && (
+                !data.campaign.exchangeCleared &&
+                members.some((account) => account.email === PILOT_EMAIL) && (
                     <p className="warning">
                         Před spuštěním ověřte, že pravidlo Exchange „HAGEMANN PF 2027 - temporary“
                         pro pilotní účet PF nepřidává.

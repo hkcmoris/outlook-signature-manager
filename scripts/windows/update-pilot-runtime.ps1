@@ -4,7 +4,9 @@
 param(
     [Parameter(Mandatory)][string]$Stage,
     [Parameter(Mandatory)][guid]$Client,
-    [switch]$UpgradeManifest
+    [switch]$UpgradeManifest,
+    [switch]$EnableFormsProbe,
+    [switch]$RefreshFormsProbe
 )
 
 $ErrorActionPreference = 'Stop'
@@ -31,6 +33,23 @@ $sources = @{
     'OutlookPilotService.cs' = "$PSScriptRoot\OutlookPilotService.cs"
 }
 $action = 'Back up and restart the pilot with updated runtime and PF disabled'
+$probeId = ''
+if ($EnableFormsProbe -or $RefreshFormsProbe) {
+    if (($EnableFormsProbe -and $RefreshFormsProbe) -or $UpgradeManifest -or $manifest.OfficeApp.Version -ne '1.0.1.0' -or
+        $locked['manifest.xml'] -ne '12384C9F040D851F123CEFA88BD43C706D694B855E09F17311E3033AFB3CFE01') {
+        throw 'Observation requires the unchanged 1.0.1.0 pilot manifest.'
+    }
+    $form = 'formulare@hagemann.cz'
+    $mailbox = @(Get-EXOMailbox -PrimarySmtpAddress $form -Properties ExternalDirectoryObjectId)
+    if ($mailbox.Count -ne 1 -or $mailbox[0].PrimarySmtpAddress -ne $form -or
+        $mailbox[0].RecipientTypeDetails -ne 'UserMailbox' -or !$mailbox[0].ExternalDirectoryObjectId) {
+        throw 'Expected the forms user mailbox.'
+    }
+    $probeId = ([guid]$mailbox[0].ExternalDirectoryObjectId).ToString()
+    if ($probeId -eq [guid]::Empty.ToString()) { throw 'Empty forms object ID.' }
+    $action = 'Add a non-signing forms probe, backing up the active pilot and preserving its PF setting'
+    if ($RefreshFormsProbe) { $action = 'Update existing forms probe code with no configuration or manifest changes' }
+}
 if ($UpgradeManifest) {
     # Pin the deployed pilot. Only the version and task pane UI may change.
     $locked['manifest.xml'] = 'F321A3906760483BA3B97A654B458148D1D185503A6C854448E376660BF95D68'
@@ -55,8 +74,8 @@ if ($UpgradeManifest) {
 if (!$PSCmdlet.ShouldProcess('WIN-ABRA', $action)) { return }
 
 # One remote operation keeps the publication mutex through preparation, restart and recovery.
-Invoke-Command -ComputerName WIN-ABRA -Authentication Kerberos -ArgumentList $Client.ToString(),$locked,$payload,$hashes -ScriptBlock {
-    param($appId,$fixedFiles,$bytes,$expected)
+Invoke-Command -ComputerName WIN-ABRA -Authentication Kerberos -ArgumentList $Client.ToString(),$locked,$payload,$hashes,$probeId,$RefreshFormsProbe.IsPresent -ScriptBlock {
+    param($appId,$fixedFiles,$bytes,$expected,$formsId,$refresh)
     $ErrorActionPreference = 'Stop'
     if ($env:COMPUTERNAME -ne 'WIN-ABRA') { throw 'Unexpected backend' }
     $root = 'C:\ProgramData\HagemannOutlookPilot'
@@ -73,19 +92,43 @@ Invoke-Command -ComputerName WIN-ABRA -Authentication Kerberos -ArgumentList $Cl
         $exe = "$root\app\$exe"
     }
     $nextManifest = $fixedFiles['manifest.xml']
+    $pf = 'false'
+    if ($formsId) { $pf = 'true' }
+    if ($formsId -and !$refresh) {
+        $targets['pilot.env'] = "$root\app\pilot.env"
+        $previousConfig = (Get-FileHash -LiteralPath $targets['pilot.env']).Hash
+        $lines = [IO.File]::ReadAllLines($targets['pilot.env'])
+        if (($lines -match '^\s*(export\s+)?ADDIN_PROBE_OID\s*=') -or
+            ($lines -contains "ADDIN_PILOT_OID=$formsId")) { throw 'Unexpected existing probe or pilot identity.' }
+        # Prepare the single configuration addition on WIN-ABRA. Do not copy
+        # settings to the deployment workstation or change any other bytes.
+        $bytes['pilot.env'] = [byte[]]([IO.File]::ReadAllBytes($targets['pilot.env']) +
+            [Text.Encoding]::ASCII.GetBytes("`r`nADDIN_PROBE_OID=$formsId`r`n"))
+        $stream = [IO.MemoryStream]::new($bytes['pilot.env'])
+        try { $expected['pilot.env'] = (Get-FileHash -InputStream $stream).Hash }
+        finally { $stream.Dispose() }
+    }
     if ($expected.ContainsKey('manifest.xml')) {
         $targets['manifest.xml'] = "$dist\public\manifest.xml"
         $nextManifest = $expected['manifest.xml']
     }
-    function Assert-PilotConfiguration($manifestHash = $fixedFiles['manifest.xml']) {
+    function Assert-PilotConfiguration($manifestHash = $fixedFiles['manifest.xml'], $installed = $false) {
         $svc = Get-CimInstance Win32_Service -Filter "Name='$service'"
         if ($svc.State -ne 'Running' -or $svc.PathName.Trim('"') -ne $targets[$exe] -or
             $svc.StartName -ne 'NT AUTHORITY\LocalService') { throw 'Unexpected pilot service' }
         $lines = [IO.File]::ReadAllLines("$root\app\pilot.env")
-        foreach ($entry in "ADDIN_CLIENT_ID=$appId",'PF_EXCHANGE_CLEARED=false') {
+        if ($formsId -and !$refresh -and !$installed -and (Get-FileHash -LiteralPath $targets['pilot.env']).Hash -ne $previousConfig) {
+            throw 'Pilot configuration changed concurrently.'
+        }
+        if ($formsId -and ($lines -match '^\s*(export\s+)?PF_FORMS_EXCHANGE_CLEARED\s*=' | Where-Object { $_ -cne 'PF_FORMS_EXCHANGE_CLEARED=false' })) {
+            throw 'Forms PF must still be disabled during observation.'
+        }
+        $entries = @("ADDIN_CLIENT_ID=$appId","PF_EXCHANGE_CLEARED=$pf")
+        if ($formsId -and ($installed -or $refresh)) { $entries += "ADDIN_PROBE_OID=$formsId" }
+        foreach ($entry in $entries) {
             $key = $entry.Split('=')[0]
             $matchesForKey = @($lines -match "^\s*(export\s+)?$key\s*=")
-            if ($matchesForKey.Count -ne 1 -or $matchesForKey[0] -cne $entry) { throw 'Wrong pilot configuration or PF enabled' }
+            if ($matchesForKey.Count -ne 1 -or $matchesForKey[0] -cne $entry) { throw 'Unexpected pilot configuration' }
         }
         if ((Get-FileHash -LiteralPath "$dist\public\manifest.xml").Hash -ne $manifestHash) {
             throw 'Unexpected deployed manifest. Check the version and upgrade switch.'
@@ -163,11 +206,13 @@ Invoke-Command -ComputerName WIN-ABRA -Authentication Kerberos -ArgumentList $Cl
         try {
             Set-PilotFiles $incoming $expected
             Start-Service $service
-            Assert-PilotConfiguration $nextManifest
+            Assert-PilotConfiguration $nextManifest $true
             $probe = @'
 const https = require('node:https');
 const req = https.get('https://win-abra.hgmann.local:3187/pilot-counters', {family:4}, res => {
     if (res.statusCode !== 200 || res.socket.remoteAddress !== '192.168.1.112') throw Error('Wrong endpoint');
+    if (process.argv[1] === 'probe' && ['auto','manual'].some(name =>
+        !/^\d+$/.test(res.headers['x-hagemann-probe-' + name] ?? ''))) throw Error('Probe counters unavailable');
     let text = '';
     res.on('data', chunk => text += chunk);
     res.on('end', () => {
@@ -176,7 +221,8 @@ const req = https.get('https://win-abra.hgmann.local:3187/pilot-counters', {fami
 });
 req.setTimeout(5000, () => req.destroy(new Error('Timeout')));
 '@
-            & 'C:\Program Files\nodejs\node.exe' --use-system-ca -e $probe
+            $check = if ($formsId) { 'probe' } else { 'pilot' }
+            & 'C:\Program Files\nodejs\node.exe' --use-system-ca -e $probe $check
             if ($LASTEXITCODE) { throw 'Pilot readiness check failed' }
         } catch {
             $reason = $_

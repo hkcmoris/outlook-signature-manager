@@ -184,11 +184,49 @@ dialog li button:hover strong {
     gap: 20px;
     grid-template-columns: minmax(338px, 30%) minmax(0, 1fr);
 }
+@media (min-width: 1021px) {
+    .workspace.with-directory {
+        grid-template-columns: clamp(338px, 100% - 730px, 440px) minmax(0, 1fr);
+    }
+}
 .panel {
     background: white;
     border: 1px solid var(--line);
     border-radius: 12px;
     box-shadow: 0 2px 6px #0e366008;
+}
+.activity-overview {
+    padding: 16px 20px;
+}
+.activity-filters {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 6px;
+    margin-top: 12px;
+}
+.activity-filters button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 9px;
+    padding: 7px 8px;
+    min-height: 46px;
+    border-radius: 7px;
+    border: 1px solid var(--line);
+    color: #435d78;
+    font-size: 13px;
+}
+.activity-filters strong {
+    font-size: 20px;
+    line-height: 1;
+}
+.activity-filters button:hover {
+    background: #f3f6fa;
+}
+.activity-filters button[aria-pressed='true'] {
+    color: #104881;
+    background: #ebf4ff;
+    border-color: #6699d6;
 }
 .status-filter {
     font-size: 13px;
@@ -232,6 +270,18 @@ dialog li button:hover strong {
     background: #ebf4ff;
     box-shadow: inset 3px 0 var(--blue);
 }
+.employee.tracked {
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding: 13px 15px;
+    gap: 7px;
+}
+.activity-labels {
+    display: grid;
+    justify-items: end;
+}
+.activity-labels .muted {
+    font-size: 12px;
+}
 .avatar {
     display: grid;
     place-items: center;
@@ -267,19 +317,24 @@ dialog li button:hover strong {
     border-radius: 50%;
     background: currentColor;
 }
-.verified {
+.verified,
+.activity-automatic {
     color: #116d51;
     background: #dbf4ea;
 }
-.pending {
+.pending,
+.activity-manual {
     color: #93540a;
     background: #fff0d3;
 }
-.missing {
+.missing,
+.activity-waiting {
     color: #516379;
     background: #edf0f5;
 }
-.conflict {
+.conflict,
+.status.unavailable,
+.activity-unavailable {
     color: #a12727;
     background: #ffe4e4;
 }
@@ -355,6 +410,9 @@ dialog li button:hover strong {
 }
 [data-mode='pilot'] .preview iframe.with-pf {
     height: min(710px, 80dvh);
+}
+[data-mode='pilot'] .preview iframe.pf-only {
+    height: 260px;
 }
 .empty {
     padding-block: 64px;
@@ -478,6 +536,10 @@ input[type='checkbox'] {
     .detail {
         grid-row: 2;
     }
+    .activity-filters button {
+        flex-direction: column;
+        gap: 4px;
+    }
 }
 @media (max-width: 640px) {
     .masthead > div {
@@ -492,6 +554,7 @@ input[type='checkbox'] {
         padding: 0;
     }
     .campaign,
+    .activity-overview,
     .detail,
     dialog {
         padding: 16px;
@@ -526,5 +589,15 @@ input[type='checkbox'] {
     }
     .roster {
         max-height: 170px;
+    }
+    .activity-filters {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .activity-filters button:first-child {
+        grid-column: 1 / -1;
+        flex-direction: row;
+    }
+    .employee.tracked {
+        padding: 10px;
     }
 }

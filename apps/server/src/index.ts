@@ -5,6 +5,7 @@ import { getBooleanEnv, getOptionalEnv } from './config/env.js';
 import { logger } from './logger.js';
 import { databasePath, SignatureStore } from './signatures/store.js';
 import { pilotAuthenticator } from './signatures/identity.js';
+import { MailboxDirectory } from './signatures/directory.js';
 
 const port = Number(getOptionalEnv('PORT', '3000'));
 const mode = getOptionalEnv('SIGNATURE_MODE', 'demo');
@@ -13,6 +14,8 @@ const addinOnly = getBooleanEnv('ADDIN_ONLY');
 if (addinOnly && mode !== 'pilot') throw new Error('ADDIN_ONLY requires SIGNATURE_MODE=pilot.');
 const authenticate = mode === 'pilot' ? pilotAuthenticator() : undefined;
 const cleared = getBooleanEnv('PF_EXCHANGE_CLEARED') && mode === 'pilot';
+const formsCleared = addinOnly && getBooleanEnv('PF_FORMS_EXCHANGE_CLEARED');
+if (formsCleared && !process.env.ADDIN_PROBE_OID) throw new Error('Missing forms mailbox identity');
 if ((addinOnly || cleared) && !authenticate) {
     throw new Error('Pilot add-in requires ADDIN_TENANT_ID, ADDIN_CLIENT_ID and ADDIN_PILOT_OID.');
 }
@@ -22,8 +25,13 @@ const store = new SignatureStore(
     cleared,
     undefined,
     addinOnly,
+    formsCleared,
 );
-const app = createApp(store, authenticate);
+const directory =
+    addinOnly && process.env.SIGNATURE_DIRECTORY
+        ? new MailboxDirectory(process.env.SIGNATURE_DIRECTORY, 'writer')
+        : undefined;
+const app = createApp(store, authenticate, undefined, directory);
 
 const server = app.listen(port, '127.0.0.1', () => {
     // The Windows service publishes TLS with HTTP.sys and keeps the private key
@@ -60,6 +68,7 @@ async function shutdown(reason: string, server: Server): Promise<void> {
         });
     });
 
+    directory?.close();
     store.close();
     logger.info('Server stopped');
 }

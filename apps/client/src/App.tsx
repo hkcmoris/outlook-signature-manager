@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import { PILOT_EMAIL, type Dashboard } from '@outlook-signature-manager/shared';
-import { AccountList, History, Preview } from './Accounts.js';
+import { AccountList, ActivationDetails, History, Preview } from './Accounts.js';
 import { assignmentBlock, CampaignBanner, CampaignManager } from './Campaign.js';
+import { ActivityDetails, ActivityOverview, type ActivityFilter } from './Directory.js';
 import { PendingReview, ReviewChecks } from './Review.js';
 import { SignatureForm } from './SignatureForm.js';
 import {
@@ -63,6 +64,8 @@ function Administration({ adminEmail, onSessionLost }: AdministrationProps) {
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
     const [notice, setNotice] = useState('');
+    const [activityFilter, setActivityFilter] = useState<ActivityFilter>('all');
+    const [refreshFailed, setRefreshFailed] = useState(false);
 
     const load = useCallback(async () => {
         setBusy(true);
@@ -71,6 +74,7 @@ function Administration({ adminEmail, onSessionLost }: AdministrationProps) {
         try {
             const result = await requestDashboard('dashboard', undefined, onSessionLost);
             setData(result);
+            setRefreshFailed(false);
             setEmail((previous) => previous || result.accounts[0].email);
             setVersionId('');
         } catch {
@@ -116,6 +120,41 @@ function Administration({ adminEmail, onSessionLost }: AdministrationProps) {
         );
         return () => clearTimeout(timer);
     }, [campaign, modal, busy, load]);
+
+    // Keep an open form on its original revision. Ignore any request still in
+    // flight when a modal opens, a write starts or the user signs out.
+    const monitor = !!adminEmail && !!data?.directory && !modal && !busy;
+    useEffect(() => {
+        if (!monitor) return;
+        let current = true;
+        let pending = false;
+        async function refresh() {
+            if (document.visibilityState !== 'visible' || pending) return;
+            pending = true;
+            try {
+                const next = await requestDashboard('dashboard', undefined, (session) => {
+                    if (current) onSessionLost?.(session);
+                });
+                if (!current) return;
+                setData((previous) =>
+                    previous && previous.revision > next.revision ? previous : next,
+                );
+                setRefreshFailed(false);
+            } catch {
+                if (current) setRefreshFailed(true);
+            } finally {
+                pending = false;
+            }
+        }
+        const tick = () => void refresh();
+        const timer = setInterval(tick, 60_000);
+        document.addEventListener('visibilitychange', tick);
+        return () => {
+            current = false;
+            clearInterval(timer);
+            document.removeEventListener('visibilitychange', tick);
+        };
+    }, [monitor, onSessionLost]);
 
     function open(next?: Modal) {
         if (busy) return;
@@ -180,18 +219,25 @@ function Administration({ adminEmail, onSessionLost }: AdministrationProps) {
 
     const { accounts } = data;
     const account = accounts.find((item) => item.email === email) ?? accounts[0];
-    const locked = data.mode === 'demo' && account.email === PILOT_EMAIL;
+    const locked =
+        account.directoryOnly ||
+        account.activation !== undefined ||
+        (data.mode === 'demo' && account.email === PILOT_EMAIL);
     const path = 'accounts/' + encodeURIComponent(account.email) + '/';
     const { versions, baselineId, conflict, verifiedId: current } = account;
     const latest = versions.at(-1);
     const selected = conflict ? baselineId : account.status === 'verified' ? current : latest?.id;
-    const version = versions.find((item) => item.id === (versionId || selected));
+    const version = account.backupUnavailable
+        ? undefined
+        : versions.find((item) => item.id === (versionId || selected));
     const history = version?.id !== selected;
     const number = (id: string | null) => versions.findIndex((item) => item.id === id) + 1;
-    const assigned = !!baselineId && data.campaign.active;
+    const assigned = !account.directoryOnly && !!baselineId && data.campaign.active;
     const blocked = assignmentBlock(account, data);
     const saved = 'Verze byla uložena ke kontrole.';
-    const allowPF = data.campaign.active && (data.mode === 'demo' || data.campaign.exchangeCleared);
+    const allowPF =
+        data.campaign.active &&
+        (account.activation !== undefined || data.mode === 'demo' || data.campaign.exchangeCleared);
     const demoPreview = data.mode === 'demo' && data.revision === 0 && !!current;
     const errorBanner = error && <p role="alert">{error}</p>;
 
@@ -233,7 +279,23 @@ function Administration({ adminEmail, onSessionLost }: AdministrationProps) {
             </header>
             <main className="wrap space-y-5 py-5" aria-busy={busy} data-mode={data.mode}>
                 <CampaignBanner data={data} manage={() => open('campaign')} />
-                {data.mode === 'pilot' &&
+                {data.directory && (
+                    <ActivityOverview
+                        directory={data.directory}
+                        accounts={accounts}
+                        filter={activityFilter}
+                        select={setActivityFilter}
+                    />
+                )}
+                {refreshFailed && (
+                    <p className="warning" role="status">
+                        Automatické obnovení selhalo. Zobrazené údaje mohou být zastaralé. Další
+                        pokus proběhne za minutu.
+                    </p>
+                )}
+                {!account.directoryOnly &&
+                    account.activation === undefined &&
+                    data.mode === 'pilot' &&
                     data.campaign.active &&
                     !data.campaign.exchangeCleared && (
                         <p className="warning">
@@ -248,9 +310,10 @@ function Administration({ adminEmail, onSessionLost }: AdministrationProps) {
                         {notice}
                     </p>
                 )}
-                <div className="workspace">
+                <div className={data.directory ? 'workspace with-directory' : 'workspace'}>
                     <AccountList
                         accounts={accounts}
+                        activityFilter={data.directory ? activityFilter : undefined}
                         selected={account}
                         select={(next) => {
                             setEmail(next.email);
@@ -262,6 +325,9 @@ function Administration({ adminEmail, onSessionLost }: AdministrationProps) {
                             <div>
                                 <div className="flex flex-wrap items-center gap-3">
                                     <h2>{account.name}</h2>
+                                    {data.directory && (
+                                        <span className="muted">Záloha podpisu</span>
+                                    )}
                                     <Status account={account} />
                                 </div>
                                 <p className="muted mt-1">
@@ -292,7 +358,7 @@ function Administration({ adminEmail, onSessionLost }: AdministrationProps) {
                             )}
                         </header>
 
-                        {conflict && (
+                        {!locked && conflict && (
                             <div className="warning flex flex-wrap items-center justify-between gap-3">
                                 <p>
                                     Podpis se změnil během kampaně. Původní verze{' '}
@@ -308,7 +374,16 @@ function Administration({ adminEmail, onSessionLost }: AdministrationProps) {
                             </div>
                         )}
 
-                        {version ? (
+                        {data.directory && <ActivityDetails account={account} />}
+                        {account.directoryOnly && !version ? null : account.activation !==
+                          undefined ? (
+                            <ActivationDetails
+                                account={account}
+                                active={data.campaign.active}
+                                busy={busy}
+                                refresh={() => void load()}
+                            />
+                        ) : version ? (
                             <>
                                 <div className="metadata flex flex-wrap items-center justify-between gap-2">
                                     <span>
@@ -337,6 +412,7 @@ function Administration({ adminEmail, onSessionLost }: AdministrationProps) {
                                         </button>
                                     </div>
                                 ) : (
+                                    !locked &&
                                     !version.verifiedAt &&
                                     !conflict && (
                                         <PendingReview
@@ -351,6 +427,7 @@ function Administration({ adminEmail, onSessionLost }: AdministrationProps) {
                                 <Preview
                                     key={[version.id, assigned, allowPF, demoPreview].join('-')}
                                     version={version}
+                                    directoryOnly={account.directoryOnly}
                                     allowPF={data.campaign.active}
                                     initialPF={
                                         allowPF &&
@@ -378,7 +455,7 @@ function Administration({ adminEmail, onSessionLost }: AdministrationProps) {
                                       (allowPF ? '' : ' · Pozastaveno do kontroly Exchange')
                                     : blocked || 'Nepřiřazeno'}
                             </p>
-                            {assigned && !conflict && !history && (
+                            {!account.directoryOnly && assigned && !conflict && !history && (
                                 <button
                                     className="secondary"
                                     type="button"
@@ -387,11 +464,15 @@ function Administration({ adminEmail, onSessionLost }: AdministrationProps) {
                                         void apply(
                                             'campaign/restore',
                                             { email: account.email },
-                                            'Původní podpis byl obnoven.',
+                                            account.activation !== undefined
+                                                ? 'Přiřazení PF bylo zrušeno.'
+                                                : 'Původní podpis byl obnoven.',
                                         )
                                     }
                                 >
-                                    Obnovit podpis bez PF
+                                    {account.activation !== undefined
+                                        ? 'Zrušit přiřazení PF'
+                                        : 'Obnovit podpis bez PF'}
                                 </button>
                             )}
                             {!blocked && !history && (
@@ -416,7 +497,7 @@ function Administration({ adminEmail, onSessionLost }: AdministrationProps) {
                 </div>
             </main>
 
-            {modal && (
+            {modal && (!locked || modal === 'campaign' || modal === 'history') && (
                 <Dialog title={titles[modal]} onClose={() => open()}>
                     {(modal === 'edit' || modal === 'import') && (
                         <SignatureForm

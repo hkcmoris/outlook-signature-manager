@@ -12,10 +12,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { PILOT_EMAIL } from '@outlook-signature-manager/shared';
+import { FORMS_EMAIL, PILOT_EMAIL, type Dashboard } from '@outlook-signature-manager/shared';
 
+import { parseActivation, type ReadActivation } from '../src/admin/activation.js';
 import { createAdminApp } from '../src/admin/app.js';
 import type { AdminIdentity } from '../src/admin/entra.js';
+import { groupId, MailboxDirectory } from '../src/signatures/directory.js';
 import { SignatureStore } from '../src/signatures/store.js';
 
 const origin = 'https://outlook.hgmann.local';
@@ -35,7 +37,11 @@ function cookie(response: Response, maxAge: number): string {
     return header.split(';')[0];
 }
 
-async function fixture(t: TestContext) {
+async function fixture(
+    t: TestContext,
+    readActivation?: ReadActivation,
+    directory?: Pick<MailboxDirectory, 'present'>,
+) {
     const assets = mkdtempSync(join(tmpdir(), 'admin-fixture-'));
     mkdirSync(join(assets, 'assets'));
     for (const file of [
@@ -63,7 +69,15 @@ async function fixture(t: TestContext) {
         },
     };
     const store = new SignatureStore('pilot', ':memory:', false, () => new Date(now));
-    const server = createAdminApp(store, identity, assets, () => now).listen(0, '127.0.0.1');
+    if (readActivation) store.registerEmptyForms();
+    const server = createAdminApp(
+        store,
+        identity,
+        assets,
+        () => now,
+        readActivation,
+        directory,
+    ).listen(0, '127.0.0.1');
     t.after(async () => {
         server.close();
         await once(server, 'close');
@@ -109,6 +123,7 @@ async function fixture(t: TestContext) {
         return session;
     }
     return {
+        store,
         request,
         login,
         calls,
@@ -236,6 +251,139 @@ void test('authorized API and logout require the admin header, writes require th
     match(loggedOut.headers.get('set-cookie')!, /Expires=.*1970/);
     strictEqual((await request(dashboard, headers)).status, 401);
     strictEqual((await request('/auth/session', headers)).status, 401);
+});
+
+void test('only authenticated admins see counters, verified empty forms remain gated independently', async (t) => {
+    let reads = 0;
+    const { request, signIn } = await fixture(t, () => {
+        if (++reads === 2) return Promise.reject(new Error('offline'));
+        return Promise.resolve({ automatic: reads - 1, manual: 1 });
+    });
+    strictEqual((await request(dashboard, admin)).status, 401);
+    strictEqual(reads, 0);
+    const headers = {
+        ...admin,
+        Cookie: await signIn(),
+        Origin: origin,
+        'Content-Type': 'application/json',
+    };
+    const view = async () => (await (await request(dashboard, headers)).json()) as Dashboard;
+    const first = await view();
+    deepStrictEqual(
+        first.accounts.map((a) => a.email),
+        [PILOT_EMAIL, FORMS_EMAIL],
+    );
+    const forms = first.accounts[1];
+    strictEqual(first.accounts[0].activation, undefined);
+    deepStrictEqual(forms.activation, { automatic: 0, manual: 1 });
+    strictEqual(forms.status, 'verified');
+    strictEqual(forms.eligible, false);
+    strictEqual(forms.baselineId, null);
+    strictEqual(forms.versions.length, 1);
+    strictEqual(forms.verifiedId, forms.versions[0].id);
+    strictEqual(forms.versions[0].replyHtml, null);
+    strictEqual(forms.versions[0].newHtml, null);
+    const offline = await view();
+    strictEqual(offline.accounts[1].activation, null);
+    strictEqual(offline.revision, first.revision);
+    const post = (path: string, value: object) =>
+        request(
+            '/api/v1/' + path,
+            headers,
+            'POST',
+            JSON.stringify({ revision: first.revision, ...value }),
+        );
+    const importPath = (email: string) => 'accounts/' + encodeURIComponent(email) + '/versions';
+    const version = { name: 'Test', source: 'web', newHtml: 'Example', replyHtml: null };
+    strictEqual((await post(importPath(FORMS_EMAIL), version)).status, 403);
+    strictEqual((await post('campaign/assign', { email: FORMS_EMAIL })).status, 409);
+    strictEqual((await post('campaign/assign', { group: forms.group })).status, 409);
+    const saved = await post(importPath(PILOT_EMAIL), version);
+    strictEqual(saved.status, 201);
+    const next = (await saved.json()) as Dashboard;
+    strictEqual(next.revision, first.revision + 1);
+    strictEqual(next.accounts[0].versions.length, 1);
+    deepStrictEqual(next.accounts[1], { ...forms, activation: { automatic: 2, manual: 1 } });
+});
+
+void test('a synced mailbox is visible only to the admin and never becomes a signature mutation target', async (t) => {
+    const folder = mkdtempSync(join(tmpdir(), 'admin-directory-'));
+    mkdirSync(join(folder, 'activity'));
+    const syncedAt = '2026-12-16T00:00:00.000Z';
+    const clock = () => Date.parse(syncedAt);
+    const email = 'synced@example.test';
+    const members = [PILOT_EMAIL, FORMS_EMAIL, email].map((address, index) => ({
+        oid: 'deadbeef-0000-0000-0000-00000000000' + index,
+        email: address,
+        name: 'Test ' + index,
+    }));
+    writeFileSync(
+        join(folder, 'roster.json'),
+        JSON.stringify({ groupId, syncedAt, memberCount: 2, members }),
+    );
+    const writer = new MailboxDirectory(folder, 'writer', clock);
+    const reader = new MailboxDirectory(folder, 'reader', clock);
+    t.after(() => {
+        reader.close();
+        writer.close();
+        rmSync(folder, { recursive: true, force: true });
+    });
+    writer.record(members[2].oid, email, 'auto');
+    const { request, signIn, store } = await fixture(
+        t,
+        () => Promise.resolve({ automatic: 0, manual: 1 }),
+        reader,
+    );
+    const before = store.dashboard();
+    const anonymous = await request(dashboard, admin);
+    strictEqual(anonymous.status, 401);
+    ok(!(await anonymous.text()).includes(email));
+    const Cookie = await signIn();
+    strictEqual((await request(dashboard, { Cookie })).status, 403);
+    const headers = { ...admin, Cookie, Origin: origin, 'Content-Type': 'application/json' };
+    const response = await request(dashboard, headers);
+    strictEqual(response.status, 200);
+    const view = (await response.json()) as Dashboard;
+    deepStrictEqual(view.directory, { syncedAt, memberCount: 2, stale: false });
+    deepStrictEqual(
+        view.accounts.map((account) => account.email),
+        [PILOT_EMAIL, FORMS_EMAIL, email],
+    );
+    deepStrictEqual(view.accounts[1].activation, { automatic: 0, manual: 1 });
+    const synced = view.accounts[2];
+    strictEqual(synced.directoryOnly, true);
+    strictEqual(synced.eligible, false);
+    deepStrictEqual(synced.activity, { automaticAt: syncedAt, manualAt: null });
+    doesNotMatch(JSON.stringify(view), /deadbeef/);
+
+    const account = 'accounts/' + encodeURIComponent(email);
+    const denied = async (path: string, value: object) => {
+        const body = JSON.stringify({ revision: view.revision, ...value });
+        strictEqual((await request('/api/v1/' + path, headers, 'POST', body)).status, 404, path);
+    };
+    await denied(account + '/versions', {
+        name: 'Test',
+        source: 'web',
+        newHtml: 'Example',
+        replyHtml: null,
+    });
+    await denied(account + '/versions/test/verify', {});
+    await denied(account + '/resolve', { keep: 'baseline' });
+    for (const action of ['assign', 'restore']) {
+        await denied('campaign/' + action, { email });
+        await denied('campaign/' + action, { group: synced.group });
+    }
+    deepStrictEqual(store.dashboard(), before);
+    deepStrictEqual(await (await request(dashboard, headers)).json(), view);
+});
+
+void test('malformed or missing counter headers are never interpreted as zero', () => {
+    const headers = { 'x-hagemann-probe-auto': '0', 'x-hagemann-probe-manual': '4' };
+    deepStrictEqual(parseActivation(headers), { automatic: 0, manual: 4 });
+    for (const bad of [undefined, '', '0, 1', '-1', '1.0', '9007199254740992', ['0']]) {
+        strictEqual(parseActivation({ ...headers, 'x-hagemann-probe-auto': bad }), null);
+        strictEqual(parseActivation({ ...headers, 'x-hagemann-probe-manual': bad }), null);
+    }
 });
 
 void test('re-authentication rotates the session and reads do not extend its thirty-minute lifetime', async (t) => {

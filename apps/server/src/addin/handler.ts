@@ -2,6 +2,7 @@ type Callback<T> = (result: { status: string; value: T; error?: { code?: number 
 type LaunchEvent = { completed(): void };
 type ComposeType = { composeType: string; coercionType: string };
 type Sender = { emailAddress: string };
+type SenderMode = 'signature' | 'activity' | 'inactive';
 
 // Keep the runtime independent of the DOM. Classic Outlook loads just one script.
 export interface ComposeItem {
@@ -18,14 +19,17 @@ export interface ComposeItem {
 
 interface Runtime {
     item(): ComposeItem;
+    senderMode?(address: string): SenderMode;
     token(): Promise<string>;
     request(url: string, options: RequestInit): Promise<Response>;
     report?(status: string, token?: string): Promise<void>;
+    feedback?(status: string): void;
     origin: string;
 }
 
 interface Attempt {
     active(): boolean;
+    mode: SenderMode;
     token?: string;
 }
 
@@ -49,24 +53,41 @@ async function sender(item: ComposeItem): Promise<string> {
 }
 
 async function update(runtime: Runtime, attempt: Attempt): Promise<string> {
-    let stage = 'compose';
+    let stage = 'sender';
     try {
         const item = runtime.item();
+        const address = await sender(item);
+        if (!attempt.active()) return stage;
+        if (!address) return stage;
+        if (runtime.senderMode) attempt.mode = runtime.senderMode(address);
+        if (attempt.mode === 'inactive') return 'inactive';
+
+        stage = 'compose';
         const type = await read<ComposeType>((done) => item.getComposeTypeAsync(done));
         if (!type || !attempt.active()) return stage;
-        if (type.coercionType !== 'html') return 'format';
+        // A verified launch in plain text is still a launch. Never insert HTML there.
+        if (type.coercionType !== 'html' && attempt.mode !== 'activity') return 'format';
         const { composeType } = type;
         if (composeType !== 'newMail' && composeType !== 'reply' && composeType !== 'forward')
             return 'type';
-        const mode = composeType === 'newMail' ? 'new' : 'reply';
+        const mode =
+            attempt.mode === 'activity' ? 'activity' : composeType === 'newMail' ? 'new' : 'reply';
 
-        stage = 'sender';
-        const address = await sender(item);
-        if (!address || !attempt.active()) return stage;
         stage = 'sso';
         const token = await runtime.token();
         if (typeof token !== 'string' || !token.trim() || !attempt.active()) return stage;
-        attempt.token = token;
+        if (mode === 'activity') {
+            // A profile or From change during SSO invalidates this observation.
+            stage = 'sender';
+            if (
+                (await sender(item)) !== address ||
+                !attempt.active() ||
+                runtime.senderMode?.(address) !== 'activity'
+            )
+                return 'changed';
+        } else {
+            attempt.token = token;
+        }
 
         stage = 'fetch';
         const url = `${runtime.origin}/api/v1/signature?sender=${encodeURIComponent(address)}&mode=${mode}`;
@@ -76,7 +97,11 @@ async function update(runtime: Runtime, attempt: Attempt): Promise<string> {
             redirect: 'error',
             cache: 'no-store',
         });
+        // An observation can never supply HTML, even if a server returns a signature.
+        if (mode === 'activity')
+            return response.status === 204 ? 'activity-connected' : 'activity-failed';
         stage = 'response';
+        if (response.status === 204) return 'skipped';
         if (response.status !== 200 || !attempt.active()) return stage;
         const data: unknown = await response.json();
         if (!data || typeof data !== 'object' || !('html' in data)) return stage;
@@ -109,7 +134,10 @@ export function createHandler(runtime: Runtime, timeoutMs = 4_000): (event: Laun
         const current = ++generation;
         let completed = false;
         let reportTimer: ReturnType<typeof setTimeout> | undefined;
-        const attempt: Attempt = { active: () => !completed && current === generation };
+        const attempt: Attempt = {
+            active: () => !completed && current === generation,
+            mode: runtime.senderMode ? 'inactive' : 'signature',
+        };
         const finish = () => {
             if (completed) return;
             completed = true;
@@ -118,10 +146,13 @@ export function createHandler(runtime: Runtime, timeoutMs = 4_000): (event: Laun
             event.completed();
         };
         const conclude = async (status: string) => {
-            if (!attempt.active() || !runtime.report) return finish();
-            reportTimer = setTimeout(finish, 300);
+            if (!attempt.active()) return finish();
             try {
-                await runtime.report(status, attempt.token);
+                if (runtime.feedback) runtime.feedback(status);
+                else if (attempt.mode === 'signature' && runtime.report) {
+                    reportTimer = setTimeout(finish, 300);
+                    await runtime.report(status, attempt.token);
+                }
             } catch {
                 // Diagnostics are best effort and must never prevent event completion.
             } finally {

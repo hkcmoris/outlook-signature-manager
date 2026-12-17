@@ -17,18 +17,10 @@ function guid(name: string): string {
     return id;
 }
 
-export function adminIdentity(): AdminIdentity {
+export function adminClient() {
     const tenant = guid('ADMIN_TENANT_ID');
     const client = guid('ADMIN_CLIENT_ID');
-    const admin = guid('ADMIN_OID');
-    const authority = `https://login.microsoftonline.com/${tenant}`;
-    const tokenUrl = authority + '/oauth2/v2.0/token';
-    const keys = createRemoteJWKSet(new URL(authority + '/discovery/v2.0/keys'));
-    const params = {
-        client_id: client,
-        redirect_uri: 'https://outlook.hgmann.local/auth/callback',
-        scope: 'openid profile',
-    };
+    const tokenUrl = `https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token`;
 
     const cert = new X509Certificate(readFileSync(getRequiredEnv('ADMIN_CERT_PATH')));
     const pem = readFileSync(getRequiredEnv('ADMIN_KEY_PATH'), 'utf8').trim();
@@ -42,6 +34,32 @@ export function adminIdentity(): AdminIdentity {
         throw new Error('Expected a matching RSA certificate and private key (2048 bits or more)');
     }
     const thumbprint = createHash('sha256').update(cert.raw).digest('base64url');
+    function assertion(): Promise<string> {
+        const now = Math.floor(Date.now() / 1000);
+        return new SignJWT()
+            .setProtectedHeader({ alg: 'PS256', typ: 'JWT', 'x5t#S256': thumbprint })
+            .setIssuer(client)
+            .setSubject(client)
+            .setAudience(tokenUrl)
+            .setJti(randomUUID())
+            .setIssuedAt(now)
+            .setNotBefore(now)
+            .setExpirationTime(now + 300)
+            .sign(key);
+    }
+    return { tenant, client, tokenUrl, assertion };
+}
+
+export function adminIdentity(): AdminIdentity {
+    const { tenant, client, tokenUrl, assertion } = adminClient();
+    const admin = guid('ADMIN_OID');
+    const authority = `https://login.microsoftonline.com/${tenant}`;
+    const keys = createRemoteJWKSet(new URL(authority + '/discovery/v2.0/keys'));
+    const params = {
+        client_id: client,
+        redirect_uri: 'https://outlook.hgmann.local/auth/callback',
+        scope: 'openid profile',
+    };
 
     return {
         authorize(state, nonce, challenge) {
@@ -61,17 +79,6 @@ export function adminIdentity(): AdminIdentity {
         async redeem(code, verifier, nonce) {
             if (!code || !verifier || !nonce) return false;
             try {
-                const now = Math.floor(Date.now() / 1000);
-                const assertion = await new SignJWT()
-                    .setProtectedHeader({ alg: 'PS256', typ: 'JWT', 'x5t#S256': thumbprint })
-                    .setIssuer(client)
-                    .setSubject(client)
-                    .setAudience(tokenUrl)
-                    .setJti(randomUUID())
-                    .setIssuedAt(now)
-                    .setNotBefore(now)
-                    .setExpirationTime(now + 300)
-                    .sign(key);
                 const response = await fetch(tokenUrl, {
                     method: 'POST',
                     redirect: 'error',
@@ -83,7 +90,7 @@ export function adminIdentity(): AdminIdentity {
                         code_verifier: verifier,
                         client_assertion_type:
                             'urn:ietf:params:oauth:client-assertion-type:jwt-bearer',
-                        client_assertion: assertion,
+                        client_assertion: await assertion(),
                     }),
                 });
                 if (!response.ok) return false;

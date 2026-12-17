@@ -1,5 +1,12 @@
 import { Router, json, type Request } from 'express';
-import { PILOT_EMAIL } from '@outlook-signature-manager/shared';
+import {
+    FORMS_EMAIL,
+    PF_HTML,
+    PILOT_EMAIL,
+    type Dashboard,
+} from '@outlook-signature-manager/shared';
+import type { ReadActivation } from '../admin/activation.js';
+import type { MailboxDirectory } from '../signatures/directory.js';
 import { Problem, inputFrom } from '../signatures/html.js';
 import type { SignatureStore, Change } from '../signatures/store.js';
 import type { Authenticate } from '../signatures/identity.js';
@@ -19,7 +26,11 @@ function localAdmin(req: Request): boolean {
     );
 }
 
-export function signatureRouter(store: SignatureStore, authenticate?: Authenticate): Router {
+export function signatureRouter(
+    store: SignatureStore,
+    authenticate?: Authenticate,
+    directory?: Pick<MailboxDirectory, 'record'>,
+): Router {
     const router = Router();
     router.use((_req, res, next) => {
         res.set('Cache-Control', 'no-store');
@@ -32,7 +43,50 @@ export function signatureRouter(store: SignatureStore, authenticate?: Authentica
             return;
         }
         const token = req.get('authorization')?.match(/^Bearer (\S+)$/i)?.[1];
-        if (!token || !(await authenticate(token)))
+        let verifiedOid: string | undefined;
+        const identity =
+            token &&
+            (await authenticate(token, (oid) => {
+                verifiedOid = oid;
+            }));
+        const { sender, mode, launch } = req.query;
+        if (
+            directory &&
+            store.addinOnly &&
+            verifiedOid &&
+            req.method === 'GET' &&
+            Object.keys(req.query).length === 3 &&
+            typeof sender === 'string' &&
+            (launch === 'auto' || launch === 'manual') &&
+            (mode === 'activity' ||
+                ((identity === 'pilot' || identity === 'probe') &&
+                    (mode === 'new' || mode === 'reply')))
+        ) {
+            // The directory also checks the exact pair of sender and verified object ID.
+            directory.record(verifiedOid, sender.toLowerCase(), launch);
+            if (mode === 'activity') return res.sendStatus(204);
+        }
+        if (mode === 'activity') return res.sendStatus(verifiedOid ? 400 : 401);
+        if (identity === 'probe' && store.addinOnly && !('event' in req.query)) {
+            // A delegate changing From must not count as a launch for this mailbox.
+            if (
+                req.method === 'GET' &&
+                Object.keys(req.query).length === 3 &&
+                typeof sender === 'string' &&
+                sender.toLowerCase() === FORMS_EMAIL &&
+                (mode === 'new' || mode === 'reply') &&
+                (launch === 'auto' || launch === 'manual')
+            ) {
+                res.set('X-Hagemann-Probe', launch);
+                if (store.signature(FORMS_EMAIL, mode) === PF_HTML) {
+                    res.json({ html: PF_HTML });
+                    return;
+                }
+            }
+            res.sendStatus(204);
+            return;
+        }
+        if (identity !== 'pilot' && !(identity === 'probe' && store.addinOnly))
             throw new Problem(401, 'Neplatná identita doplňku.');
         // Only accept the two success callbacks from a verified pilot identity.
         // No message identifiers or signature data are part of the acknowledgement.
@@ -45,10 +99,14 @@ export function signatureRouter(store: SignatureStore, authenticate?: Authentica
             ) {
                 throw new Problem(400, 'Neplatné potvrzení doplňku.');
             }
+            if (
+                identity === 'probe' &&
+                store.signature(FORMS_EMAIL, event === 'applied-new' ? 'new' : 'reply') !== PF_HTML
+            )
+                throw new Problem(401, 'Neplatné potvrzení doplňku.');
             res.sendStatus(204);
             return;
         }
-        const { sender, mode } = req.query;
         if (typeof sender !== 'string' || sender.toLowerCase() !== PILOT_EMAIL) {
             res.sendStatus(204);
             return;
@@ -69,19 +127,31 @@ export function signatureRouter(store: SignatureStore, authenticate?: Authentica
 }
 
 // Each host authenticates the request before mounting these shared operations.
-export function adminRouter(store: SignatureStore): Router {
+export function adminRouter(
+    store: SignatureStore,
+    readActivation?: ReadActivation,
+    directory?: Pick<MailboxDirectory, 'present'>,
+): Router {
     const router = Router();
     router.use(json({ limit: '512kb' }));
 
-    router.get('/dashboard', (_req, res) => {
-        res.json(store.dashboard());
+    // Live counters do not affect the database revision or any campaign decision.
+    async function present(state: Dashboard): Promise<Dashboard> {
+        if (state.mode !== 'pilot') return state;
+        const forms = state.accounts.find((account) => account.email === FORMS_EMAIL);
+        if (forms && readActivation) forms.activation = await readActivation().catch(() => null);
+        return directory ? directory.present(state) : state;
+    }
+
+    router.get('/dashboard', async (_req, res) => {
+        res.json(await present(store.dashboard()));
     });
 
     function mutation(
         path: string,
         command: (params: Record<string, string>, body: Record<string, unknown>) => Change,
     ): void {
-        router.post(path, (req, res) => {
+        router.post(path, async (req, res) => {
             if (
                 !req.is('application/json') ||
                 !req.body ||
@@ -93,7 +163,7 @@ export function adminRouter(store: SignatureStore): Router {
             const body = req.body as Record<string, unknown>;
             const action = command(req.params as Record<string, string>, body);
             res.status(action.action === 'import' ? 201 : 200).json(
-                store.change(body.revision, action),
+                await present(store.change(body.revision, action)),
             );
         });
     }

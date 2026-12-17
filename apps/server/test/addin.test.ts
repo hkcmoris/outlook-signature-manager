@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
+import { FORMS_EMAIL, PILOT_EMAIL } from '@outlook-signature-manager/shared';
 import { build } from 'esbuild';
 import { createHandler, type ComposeItem } from '../src/addin/handler.js';
 
@@ -206,7 +207,7 @@ void test('missing, untrusted or oversized responses and a network failure prese
     strictEqual(state.completions, 7);
     deepStrictEqual(
         state.reports.map((r) => r.status),
-        [...Array<string>(6).fill('response'), 'fetch'],
+        ['skipped', ...Array<string>(5).fill('response'), 'fetch'],
     );
 });
 
@@ -238,8 +239,10 @@ void test('only safe numeric error codes are reported, even with missing Office 
             done({ status: 'failed', error: { code }, value: undefined });
         await run();
     }
+    const readSender = item.from.getAsync.bind(item.from);
     item.from.getAsync = (done) => done(null);
     await run();
+    item.from.getAsync = readSender;
     item.getComposeTypeAsync = (done) => done(null);
     await run();
     strictEqual(state.completions, 13);
@@ -300,6 +303,8 @@ async function bundleRuntime() {
 
 void test('the pane waits for a click and never reports a manual insert as an automatic event', async () => {
     const { state, item, runtime } = outlook();
+    state.sender = PILOT_EMAIL;
+    const userProfile = { emailAddress: PILOT_EMAIL };
     let click!: () => void;
     const button = {
         disabled: true,
@@ -313,7 +318,7 @@ void test('the pane waits for a click and never reports a manual insert as an au
     runInNewContext(await bundleRuntime(), {
         Office: {
             onReady: () => Promise.resolve({ host: 'Outlook' }),
-            context: { mailbox: { item } },
+            context: { mailbox: { item, userProfile } },
             auth,
             actions: { associate() {} },
         },
@@ -342,15 +347,311 @@ void test('the pane waits for a click and never reports a manual insert as an au
     await setImmediate();
     match(result.textContent, /sso-13005/);
     doesNotMatch(result.textContent, /private/);
+    state.sender = 'other@hagemann.cz';
+    click();
+    await setImmediate();
+    match(result.textContent, /Pro tuto schránku zatím není centrální podpis zapnutý/);
+    strictEqual(button.disabled, false);
     strictEqual(state.writes, 1);
     strictEqual(state.calls.length, 1);
-    match(state.calls[0].url, /signature\?sender=/);
+    match(state.calls[0].url, /signature\?sender=.*&launch=manual$/);
+
+    userProfile.emailAddress = state.sender;
+    auth.getAccessToken = runtime.token;
+    state.reply = () => Promise.resolve(new Response(null, { status: 204 }));
+    click();
+    await setImmediate();
+    match(result.textContent, /Pro tuto schránku zatím není centrální podpis zapnutý/);
+    state.reply = () => Promise.resolve(Response.json({ html: full }));
+    click();
+    await setImmediate();
+    match(result.textContent, /Služba nepotvrdila připojení/);
+    state.reply = () => Promise.reject(new Error('offline'));
+    click();
+    await setImmediate();
+    match(result.textContent, /Služba není dostupná/);
+    strictEqual(button.disabled, false);
+    strictEqual(state.writes, 1);
+    strictEqual(state.calls.length, 4);
+    for (const { url } of state.calls.slice(1))
+        strictEqual(
+            url,
+            origin + '/api/v1/signature?sender=other%40hagemann.cz&mode=activity&launch=manual',
+        );
+});
+
+void test('only a manual connection check can prompt, retry SSO and report without changing a signature', async () => {
+    const { state, item, runtime } = outlook();
+    state.sender = 'jana.novakova@hagemann.cz';
+    const userProfile = { emailAddress: state.sender };
+    const prompts: Record<string, boolean>[] = [];
+    let click!: () => void;
+    const button = {
+        disabled: true,
+        textContent: '',
+        addEventListener(_event: string, handler: () => void) {
+            click = handler;
+        },
+    };
+    const result = { textContent: '' };
+    const explanation = { textContent: '' };
+    const elements = new Map([
+        ['#insert', button],
+        ['#result', result],
+        ['h1 + p', explanation],
+    ]);
+    runInNewContext(await bundleRuntime(), {
+        Office: {
+            onReady: () => Promise.resolve({ host: 'Outlook' }),
+            context: { mailbox: { item, userProfile } },
+            auth: {
+                getAccessToken(options: Record<string, boolean>) {
+                    prompts.push({ ...options });
+                    return runtime.token();
+                },
+            },
+        },
+        document: {
+            querySelector: (id: string) => elements.get(id),
+            addEventListener: (_event: string, handler: () => void) => handler(),
+        },
+        fetch: runtime.request.bind(runtime),
+        setTimeout,
+        clearTimeout,
+    });
+    await setImmediate();
+    strictEqual(button.textContent, 'Ověřit připojení');
+    match(explanation.textContent, /nezmění zprávu ani podpis/);
+    strictEqual(prompts.length, 0);
+    runtime.token = () =>
+        Promise.reject(Object.assign(new Error('private@example.test'), { code: 13006 }));
+    click();
+    click();
+    await setImmediate();
+    strictEqual(button.disabled, false);
+    match(result.textContent, /sso-13006.*jednotnému přihlášení/);
+    doesNotMatch(result.textContent, /private/);
+    strictEqual(state.calls.length, 0);
+    let accept!: (token: string) => void;
+    runtime.token = () =>
+        new Promise<string>((resolve) => {
+            accept = resolve;
+        });
+    state.reply = () => Promise.resolve(new Response(null, { status: 204 }));
+    click();
+    await setImmediate();
+    strictEqual(button.disabled, true);
+    accept('test-only');
+    await setImmediate();
+    match(result.textContent, /Přihlášení přes Office proběhlo/);
+    strictEqual(
+        state.calls[0].url,
+        origin + '/api/v1/signature?sender=jana.novakova%40hagemann.cz&mode=activity&launch=manual',
+    );
+    click();
+    await setImmediate();
+    state.sender = PILOT_EMAIL;
+    accept('test-only');
+    await setImmediate();
+    match(result.textContent, /Odesílatel se změnil/);
+    userProfile.emailAddress = PILOT_EMAIL;
+    click();
+    await setImmediate();
+    match(result.textContent, /znovu otevřete panel/);
+    strictEqual(prompts.length, 3);
+    for (const options of prompts)
+        deepStrictEqual(options, { allowSignInPrompt: true, allowConsentPrompt: true });
+    strictEqual(state.calls.length, 1);
+    strictEqual(state.writes, 0);
+    strictEqual(state.signature, 'Native signature');
+});
+
+void test('unrecognized senders remain passive and the two pilot senders retain the signature path', async () => {
+    const { state, item } = outlook();
+    const handlers = new Map<string, ReturnType<typeof createHandler>>();
+    let tokens = 0;
+    const requests: string[] = [];
+    const userProfile: { emailAddress?: string } = {};
+    runInNewContext(await bundleRuntime(), {
+        Office: {
+            context: { mailbox: { item, userProfile } },
+            auth: {
+                getAccessToken: () => {
+                    tokens++;
+                    return Promise.resolve('test-only');
+                },
+            },
+            actions: {
+                associate: (name: string, handler: ReturnType<typeof createHandler>) =>
+                    handlers.set(name, handler),
+            },
+        },
+        setTimeout,
+        clearTimeout,
+        fetch: (url: string) => {
+            requests.push(url);
+            return Promise.resolve(new Response(null, { status: 204 }));
+        },
+    });
+    const run = (name: string) =>
+        new Promise<void>((resolve) => handlers.get(name)!({ completed: resolve }));
+    state.sender = 'other@hagemann.cz';
+    await run('onNewMessage');
+    userProfile.emailAddress = 'another@hagemann.cz';
+    await run('onSenderChanged');
+    for (const address of [
+        'other@example.test',
+        PILOT_EMAIL + '.example',
+        'a+tag@hagemann.cz',
+        'name@sub.hagemann.cz',
+        'a@@hagemann.sk',
+        'name@hagemann.cz.test',
+        '.a@hagemann.cz',
+        'a..b@hagemann.cz',
+        '',
+    ]) {
+        userProfile.emailAddress = address;
+        state.sender = address;
+        state.coercionType = 'html';
+        await run('onNewMessage');
+        state.coercionType = 'text';
+        await run('onSenderChanged');
+    }
+    const readSender = item.from.getAsync.bind(item.from);
+    item.from.getAsync = (done) => done(null);
+    await run('onNewMessage');
+    item.from.getAsync = readSender;
+    strictEqual(tokens, 0);
+    deepStrictEqual(requests, []);
+    state.coercionType = 'html';
+    for (const address of [PILOT_EMAIL, FORMS_EMAIL]) {
+        state.sender = ' ' + address.toUpperCase() + ' ';
+        await run('onSenderChanged');
+        state.sender = 'other@hagemann.cz';
+        await run('onSenderChanged');
+    }
+    strictEqual(tokens, 2);
+    deepStrictEqual(
+        requests,
+        [PILOT_EMAIL, FORMS_EMAIL].map(
+            (address) =>
+                origin +
+                '/api/v1/signature?sender=' +
+                encodeURIComponent(address) +
+                '&mode=new&launch=auto',
+        ),
+    );
+    strictEqual(state.writes, 0);
+    strictEqual(state.signature, 'Native signature');
+});
+
+void test('matched company profiles report activity once, without reading HTML or posting extra diagnostics', async () => {
+    const { state, item, runtime } = outlook();
+    const userProfile = { emailAddress: '' };
+    const handlers = new Map<string, ReturnType<typeof createHandler>>();
+    const prompts: Record<string, boolean>[] = [];
+    const auth = {
+        getAccessToken: (options: Record<string, boolean>) => {
+            prompts.push({ ...options });
+            return runtime.token();
+        },
+    };
+    runInNewContext(await bundleRuntime(), {
+        Office: {
+            context: { mailbox: { item, userProfile } },
+            auth,
+            actions: {
+                associate: (name: string, handler: ReturnType<typeof createHandler>) =>
+                    handlers.set(name, handler),
+            },
+        },
+        setTimeout,
+        clearTimeout,
+        fetch: runtime.request.bind(runtime),
+    });
+    const run = (name: string) =>
+        new Promise<void>((resolve) => handlers.get(name)!({ completed: resolve }));
+    const unexpected = Response.json({ html: full });
+    state.reply = () => Promise.resolve(unexpected);
+    state.sender = '  Jana.Novakova@HAGEMANN.CZ ';
+    userProfile.emailAddress = 'jana.novakova@hagemann.cz';
+    await run('onNewMessage');
+    strictEqual(unexpected.bodyUsed, false);
+    state.sender = 'peter@hagemann.sk';
+    userProfile.emailAddress = ' PETER@HAGEMANN.SK ';
+    state.composeType = 'reply';
+    state.coercionType = 'text';
+    state.reply = () => Promise.resolve(new Response(null, { status: 204 }));
+    await run('onSenderChanged');
+    state.coercionType = 'html';
+    state.composeType = 'forward';
+    state.reply = () => Promise.reject(new Error('offline'));
+    await run('onNewMessage');
+    state.reply = () => Promise.resolve(new Response(null, { status: 401 }));
+    await run('onNewMessage');
+    runtime.token = () => Promise.reject(Object.assign(new Error('no consent'), { code: 13005 }));
+    await run('onNewMessage');
+    runtime.token = () => {
+        userProfile.emailAddress = 'different@hagemann.sk';
+        return Promise.resolve('test-only');
+    };
+    await run('onNewMessage');
+    userProfile.emailAddress = state.sender;
+    runtime.token = () => {
+        state.sender = 'different@hagemann.sk';
+        return Promise.resolve('test-only');
+    };
+    await run('onSenderChanged');
+    strictEqual(prompts.length, 7);
+    for (const options of prompts)
+        deepStrictEqual(options, { allowSignInPrompt: false, allowConsentPrompt: false });
+    deepStrictEqual(
+        state.calls.map((call) => call.url),
+        ['jana.novakova%40hagemann.cz', ...Array<string>(3).fill('peter%40hagemann.sk')].map(
+            (sender) =>
+                origin + '/api/v1/signature?sender=' + sender + '&mode=activity&launch=auto',
+        ),
+    );
+    for (const { options } of state.calls) {
+        strictEqual(options?.method ?? 'GET', 'GET');
+        strictEqual(options?.redirect, 'error');
+        strictEqual(options?.credentials, 'omit');
+        strictEqual(options?.cache, 'no-store');
+        strictEqual(options?.body, undefined);
+        strictEqual(new Headers(options?.headers).get('Authorization'), 'Bearer test-only');
+    }
+    strictEqual(state.writes, 0);
+    strictEqual(state.signature, 'Native signature');
+});
+
+void test('a timed-out activity attempt completes once without late writing or reporting', async () => {
+    const { state, runtime } = outlook();
+    const response = pendingResponse();
+    state.reply = () => response.promise;
+    const handler = createHandler({ ...runtime, senderMode: () => 'activity' }, 15);
+    await new Promise<void>((resolve) =>
+        handler({
+            completed() {
+                state.completions++;
+                resolve();
+            },
+        }),
+    );
+    const late = Response.json({ html: full });
+    response.resolve(late);
+    await setImmediate();
+    strictEqual(state.calls.length, 1);
+    strictEqual(state.completions, 1);
+    strictEqual(late.bodyUsed, false);
+    strictEqual(state.writes, 0);
+    deepStrictEqual(state.reports, []);
 });
 
 void test('bundled Office runtime reports only allowlisted statuses with optional bearer headers', async () => {
     const script = await bundleRuntime();
     runInNewContext(script, { Office: null });
     const { item, state, runtime } = outlook();
+    state.sender = PILOT_EMAIL;
     const handlers = new Map<string, ReturnType<typeof createHandler>>();
     const office = {
         context: { mailbox: { item } },
@@ -376,6 +677,11 @@ void test('bundled Office runtime reports only allowlisted statuses with optiona
     await run('onNewMessage');
     state.composeType = 'reply';
     await run('onSenderChanged');
+    strictEqual(state.calls.length, 2);
+    for (const call of state.calls) match(call.url, /&launch=auto$/);
+    state.reply = () => Promise.resolve(new Response(null, { status: 204 }));
+    await run('onNewMessage');
+    strictEqual(state.writes, 2);
     office.auth.getAccessToken = () =>
         Promise.reject(Object.assign(new Error('private@example.test'), { code: 13005 }));
     await run('onNewMessage');
