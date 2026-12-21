@@ -9,6 +9,11 @@ import { readFormsActivation } from './activation.js';
 import { archiveName, readBackups } from './backups.js';
 import { adminIdentity } from './entra.js';
 import { startDirectorySync } from './sync.js';
+import { groupReader, lucieTrial, readArchive, trialStatus } from '../roaming/archive.js';
+import { pfCampaign } from '../roaming/pfCampaign.js';
+import { pfTrial } from '../roaming/pfTrial.js';
+import { groupSettings } from '../roaming/groupJobs.js';
+import { groupPfAdmin } from '../roaming/groupPf.js';
 
 const identity = adminIdentity();
 const forms = getBooleanEnv('ADMIN_FORMS_PILOT');
@@ -53,6 +58,32 @@ const stopSync =
           )
         : undefined;
 // The deployment bundle runs from service/apps/server/dist/admin.mjs.
+const roaming = process.env.ROAMING_DIRECTORY
+    ? ({
+          directory: process.env.ROAMING_DIRECTORY,
+          oid: getRequiredEnv('ADDIN_PILOT_OID'),
+          email: PILOT_EMAIL,
+      } as const)
+    : undefined;
+const trial = roaming && lucieTrial(roaming.directory);
+const group =
+    roaming && folder && getBooleanEnv('ROAMING_GROUP_ENABLED')
+        ? groupReader(roaming.directory, folder)
+        : undefined;
+if (group && roaming && folder) {
+    const settings = groupSettings(
+        roaming.directory,
+        folder,
+        () => store.dashboard().campaign.active,
+    );
+    if (settings) group.groupPf = groupPfAdmin(settings);
+    const campaign = pfCampaign(roaming.directory, folder, () => store.dashboard().campaign.active);
+    if (campaign) group.campaign = campaign;
+    else {
+        const test = pfTrial(roaming.directory, folder);
+        if (test) group.trial = test;
+    }
+}
 const app = createAdminApp(
     store,
     identity,
@@ -60,6 +91,12 @@ const app = createAdminApp(
     Date.now,
     forms ? readFormsActivation : undefined,
     directory,
+    !roaming
+        ? undefined
+        : getBooleanEnv('ROAMING_GROUP_ENABLED')
+          ? group
+          : (email) =>
+                email === PILOT_EMAIL ? readArchive(roaming) : trialStatus(trial, Date.now()),
 );
 const server = app.listen(0, '127.0.0.1', () => {
     const address = server.address();

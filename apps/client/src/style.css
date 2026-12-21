@@ -198,6 +198,17 @@ dialog li button:hover strong {
 .activity-overview {
     padding: 16px 20px;
 }
+.group-pf-table :is(th, td) {
+    padding: 10px 12px;
+}
+.group-pf-table th {
+    color: #435d78;
+    font-weight: 600;
+    white-space: nowrap;
+}
+dialog:has(.group-pf-preview) {
+    width: min(1350px, 94vw);
+}
 .activity-filters {
     display: grid;
     grid-template-columns: repeat(5, minmax(0, 1fr));
@@ -281,6 +292,23 @@ dialog li button:hover strong {
 }
 .activity-labels .muted {
     font-size: 12px;
+}
+.cloud-state {
+    display: block;
+    font-size: 12px;
+    margin-top: 2px;
+}
+.cloud-waiting {
+    color: var(--muted);
+}
+.cloud-ok {
+    color: #116d51;
+}
+.cloud-consent {
+    color: #93540a;
+}
+.cloud-error {
+    color: #a12727;
 }
 .avatar {
     display: grid;

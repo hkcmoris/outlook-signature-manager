@@ -2,9 +2,20 @@ import { useState } from 'react';
 import { PILOT_EMAIL, type Account, type Dashboard } from '@outlook-signature-manager/shared';
 import { Icon, prague } from './ui.js';
 
+export function managedInOutlook(account: Account, data: Dashboard): boolean {
+    const row = data.groupPf?.rows.find((item) => item.email === account.email);
+    return !!row && (row.migrated === true || (!!account.directoryOnly && row.state !== 'pilot'));
+}
+
+function addinAccounts(data: Dashboard) {
+    return data.accounts.filter(
+        (account) => !account.directoryOnly && !managedInOutlook(account, data),
+    );
+}
+
 export function CampaignBanner({ data, manage }: { data: Dashboard; manage: () => void }) {
     const { campaign } = data;
-    const accounts = data.accounts.filter((account) => !account.directoryOnly);
+    const accounts = addinAccounts(data);
     const assigned = accounts.filter((account) => account.baselineId).length;
     const blocked =
         data.mode === 'pilot' &&
@@ -15,7 +26,7 @@ export function CampaignBanner({ data, manage }: { data: Dashboard; manage: () =
         <section className="campaign flex flex-wrap items-center gap-x-8 gap-y-4">
             <div className="flex items-center gap-3">
                 <Icon name="star" />
-                <h2>PF 2027</h2>
+                <h2>{data.groupPf ? 'PF 2027 v doplňku' : 'PF 2027'}</h2>
                 <span className="phase">
                     {!campaign.active
                         ? 'Ukončeno'
@@ -41,15 +52,17 @@ export function CampaignBanner({ data, manage }: { data: Dashboard; manage: () =
             </div>
             <button type="button" className="secondary sm:ml-auto" onClick={manage}>
                 <Icon name="settings" />
-                Správa kampaně
+                {data.groupPf ? 'Správa doplňku' : 'Správa kampaně'}
             </button>
         </section>
     );
 }
 
 export function assignmentBlock(account: Account, data: Dashboard): string {
+    if (managedInOutlook(account, data))
+        return 'Výchozí podpis spravujete v části PF 2027 v Outlooku.';
     if (account.directoryOnly)
-        return account.versions.length
+        return account.versions.length || account.roaming
             ? 'Doplněk pro tuto schránku PF nevkládá.'
             : 'Pouze sledování spuštění doplňku.';
     if (!data.campaign.active) return 'Kampaň skončila.';
@@ -73,7 +86,7 @@ interface CampaignManagerProps {
 }
 
 export function CampaignManager({ data, busy, apply }: CampaignManagerProps) {
-    const accounts = data.accounts.filter((account) => !account.directoryOnly);
+    const accounts = addinAccounts(data);
     const groups = [...new Set(accounts.map((account) => account.group))];
     const [group, setGroup] = useState(groups[0]);
     const [ending, setEnding] = useState(false);
@@ -141,6 +154,11 @@ export function CampaignManager({ data, busy, apply }: CampaignManagerProps) {
             )}
             {active && (
                 <div className="space-y-3 border-t border-slate-200 pt-4">
+                    {data.groupPf && !data.groupPf.ended && (
+                        <p className="warning">
+                            Ukončením celé kampaně zastavíte i skupinové PF v Outlooku.
+                        </p>
+                    )}
                     <p className="muted">
                         Ukončení zastaví PF pro všechny skupiny a obnoví jejich podpisy. Konflikty
                         verzí vyřešíte u jednotlivých účtů.

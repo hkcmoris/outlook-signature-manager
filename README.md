@@ -1,12 +1,16 @@
 # HAGEMANN · správa podpisů Outlooku
 
-MVP pro Microsoft 365 spravuje ověřené osobní podpisy a samostatnou kampaň PF 2027. Doplněk Office.js při psaní nastaví celý podpis včetně případného PF. Server nemění nastavení schránky. Bez ověřené zálohy doplněk do zprávy nezasáhne.
+MVP pro Microsoft 365 spravuje ověřené osobní podpisy a samostatnou kampaň PF 2027. Doplněk Office.js při psaní nastaví celý podpis včetně případného PF. Bez ověřené zálohy doplněk do zprávy nezasáhne. Běžný provoz nemění nastavení schránky. Samostatně lze povolit [jednorázovou zkoušku zápisu roamingové kopie u Lucie](docs/admin.md#jednorázová-zkouška-zápisu-pf-u-lucie) s návratem obou voleb za tři minuty.
 
 **[Výsledky ostrého pilotu a meze ověření](docs/windows-pilot.md)** · [Výchozí stav a záloha](docs/pilot.md) · [Import OM](docs/import-classic.md) · [Pravidlo Exchange](docs/exchange.md) · [Nasazení doplňku a testovací matice](docs/outlook-addin.md)
 
 **[Interní správa podpisů](https://outlook.hgmann.local/)** používá Microsoft Entra ID a účet `admin@hagemann.cz`. [Stav doplňku](https://outlook.hgmann.local/status) zůstává dostupný bez přihlášení. Viz [instalace a zabezpečení administrace](docs/admin.md) a [pilot na WIN-ABRA a TERMINAL2016](docs/windows-pilot.md).
 
 Hostovaná administrace [synchronizuje členy skupiny Podpisy HAGEMANN](docs/admin.md#synchronizace-skupiny-a-aktivace) po 15 minutách. Přehled po minutě obnovuje poslední ověřená automatická a ruční spuštění doplňku. Členové bez zálohy jsou jen ke čtení.
+
+Pro přímé členy skupiny **Podpisy HAGEMANN** je zapnutý [automatický import cloudových podpisů](docs/admin.md#cloudové-podpisy-v-outlooku). Při psaní zprávy doplněk předá ověřenou identitu Office. Služba načte obsah podpisů a obě výchozí volby přes experimentální rozhraní Outlook Cloud Settings. Potřebuje spojení s interním serverem a delegované `MailboxSettings.Read`. Přehled v administraci rozlišuje aktivitu doplňku, stav importu a verze pro odesílání. Uložené kopie zůstávají oddělené od schválených podpisů a kampaní.
+
+Volitelná [skupinová správa PF 2027](docs/group-pf.md) přidává do hostované administrace porovnání podpisů, hromadné schválení, přípravu českých a slovenských kopií, přepnutí výchozích voleb a časovanou obnovu. Vyžaduje samostatnou konfiguraci obou služeb a [ověření výjimek Exchange](docs/exchange-group.md). Výchozí stav je vypnuto.
 
 ## Spuštění na místním počítači
 

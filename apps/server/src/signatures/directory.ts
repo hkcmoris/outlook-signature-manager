@@ -13,11 +13,13 @@ export const groupId = 'b89379eb-5b3f-48af-8ea9-369be44d83f6';
 const staleMs = 90 * 60_000;
 const maxAgeMs = 24 * 60 * 60_000;
 type Activity = NonNullable<Account['activity']>;
+type Members = Map<string, { oid: string; name: string }>;
 
 interface Roster {
     syncedAt: string;
     memberCount: number;
-    members: Map<string, { oid: string; name: string }>;
+    members: Members;
+    direct?: Members;
 }
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -45,6 +47,12 @@ function readRoster(folder: string, now: number): Roster | undefined {
 
 export function validRoster(data: unknown, now: number): boolean {
     return !!parseRoster(data, now);
+}
+
+// Never infer membership from a direct assignment, a legacy roster or a cached dashboard.
+export function groupMembers(folder: string, now: number): Members | undefined {
+    const roster = readRoster(folder, now);
+    if (roster && now - Date.parse(roster.syncedAt) < staleMs) return roster.direct;
 }
 
 export function currentMember(folder: string, now: number, email: string, oid: string): boolean {
@@ -76,7 +84,9 @@ function parseRoster(data: unknown, now: number): Roster | undefined {
     )
         return;
 
-    const members: Roster['members'] = new Map();
+    const members: Members = new Map();
+    const direct: Members = new Map();
+    let marked = 0;
     const seen = new Set<string>();
     for (const entry of data.members as unknown[]) {
         if (!object(entry)) return;
@@ -96,11 +106,20 @@ function parseRoster(data: unknown, now: number): Roster | undefined {
             name.length > 256
         )
             return;
-        members.set(email, { oid, name: name.trim() });
+        const member = { oid, name: name.trim() };
+        if (Object.hasOwn(entry, 'inGroup')) {
+            if (typeof entry.inGroup !== 'boolean') return;
+            if (entry.inGroup) direct.set(email, member);
+            else if (email !== PILOT_EMAIL && email !== FORMS_EMAIL) return;
+            marked++;
+        }
+        members.set(email, member);
         seen.add(oid);
     }
     if (!members.has(PILOT_EMAIL) || !members.has(FORMS_EMAIL)) return;
-    return { syncedAt, memberCount, members };
+    if (!marked) return { syncedAt, memberCount, members };
+    if (marked !== members.size || direct.size !== memberCount) return;
+    return { syncedAt, memberCount, members, direct };
 }
 
 // This is an administrative projection, never a signature source or an authorization decision.

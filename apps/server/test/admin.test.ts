@@ -12,10 +12,19 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { FORMS_EMAIL, PILOT_EMAIL, type Dashboard } from '@outlook-signature-manager/shared';
+import {
+    FORMS_EMAIL,
+    LUCIE_EMAIL,
+    PF_END,
+    PILOT_EMAIL,
+    type Dashboard,
+    type RoamingSnapshot,
+    type RoamingStatus,
+} from '@outlook-signature-manager/shared';
 
 import { parseActivation, type ReadActivation } from '../src/admin/activation.js';
 import { createAdminApp } from '../src/admin/app.js';
+import type { ReadStatus } from '../src/routes/signatureRouter.js';
 import type { AdminIdentity } from '../src/admin/entra.js';
 import { groupId, MailboxDirectory } from '../src/signatures/directory.js';
 import { SignatureStore } from '../src/signatures/store.js';
@@ -41,6 +50,8 @@ async function fixture(
     t: TestContext,
     readActivation?: ReadActivation,
     directory?: Pick<MailboxDirectory, 'present'>,
+    readRoaming?: ReadStatus,
+    mode: Dashboard['mode'] = 'pilot',
 ) {
     const assets = mkdtempSync(join(tmpdir(), 'admin-fixture-'));
     mkdirSync(join(assets, 'assets'));
@@ -68,7 +79,7 @@ async function fixture(
             return Promise.resolve(code === 'authorized');
         },
     };
-    const store = new SignatureStore('pilot', ':memory:', false, () => new Date(now));
+    const store = new SignatureStore(mode, ':memory:', false, () => new Date(now));
     if (readActivation) store.registerEmptyForms();
     const server = createAdminApp(
         store,
@@ -77,6 +88,7 @@ async function fixture(
         () => now,
         readActivation,
         directory,
+        readRoaming,
     ).listen(0, '127.0.0.1');
     t.after(async () => {
         server.close();
@@ -304,6 +316,547 @@ void test('only authenticated admins see counters, verified empty forms remain g
     strictEqual(next.revision, first.revision + 1);
     strictEqual(next.accounts[0].versions.length, 1);
     deepStrictEqual(next.accounts[1], { ...forms, activation: { automatic: 2, manual: 1 } });
+});
+
+void test('only authenticated pilot dashboards include the owner roaming status before directory enrichment', async (t) => {
+    const status: RoamingStatus = {
+        state: 'consent',
+        attemptedAt: '2026-12-16T00:00:00.000Z',
+        syncedAt: null,
+        snapshot: null,
+    };
+    const presented: (RoamingStatus | undefined)[] = [];
+    let reads = 0;
+    const readRoaming = () => {
+        if (++reads > 1) throw new Error('private');
+        return status;
+    };
+    const { request, signIn, store } = await fixture(
+        t,
+        () => Promise.resolve({ automatic: 0, manual: 0 }),
+        {
+            present(state) {
+                presented.push(
+                    state.accounts.find((account) => account.email === PILOT_EMAIL)?.roaming,
+                );
+                return state;
+            },
+        },
+        readRoaming,
+    );
+    const before = store.dashboard();
+    strictEqual((await request(dashboard, admin)).status, 401);
+    const Cookie = await signIn();
+    strictEqual((await request(dashboard, { Cookie })).status, 403);
+    strictEqual(reads, 0);
+    const view = async () =>
+        (await (await request(dashboard, { Cookie, ...admin })).json()) as Dashboard;
+    const first = await view();
+    deepStrictEqual(presented, [status]);
+    deepStrictEqual(
+        first.accounts.map((account) => [account.email, account.roaming]),
+        [
+            [PILOT_EMAIL, status],
+            [FORMS_EMAIL, undefined],
+        ],
+    );
+    const second = await view();
+    deepStrictEqual(second.accounts[0].roaming, {
+        state: 'error',
+        attemptedAt: null,
+        syncedAt: null,
+        snapshot: null,
+    });
+    deepStrictEqual(store.dashboard(), before);
+    const demo = await fixture(t, undefined, undefined, readRoaming, 'demo');
+    const response = await demo.request(dashboard, { Cookie: await demo.signIn(), ...admin });
+    strictEqual(response.status, 200);
+    doesNotMatch(await response.text(), /"roaming"/);
+    strictEqual(reads, 2);
+});
+
+void test('consent trial is visible only for the exact directory account on a fresh authorized dashboard', async (t) => {
+    let stale = false;
+    const calls: string[] = [];
+    const status: RoamingStatus = {
+        state: 'consent',
+        snapshot: null,
+        attemptedAt: '2026-12-17T11:00:00Z',
+        syncedAt: null,
+    };
+    const { request, signIn } = await fixture(
+        t,
+        undefined,
+        {
+            present(state) {
+                const members = [LUCIE_EMAIL, 'someone@example.test'].map((email) => ({
+                    ...state.accounts[0],
+                    email,
+                    directoryOnly: true,
+                    roaming: undefined,
+                }));
+                return {
+                    ...state,
+                    directory: { syncedAt: status.attemptedAt, memberCount: 2, stale },
+                    accounts: [...state.accounts, ...members],
+                };
+            },
+        },
+        (email) => {
+            calls.push(email);
+            return email === LUCIE_EMAIL ? status : undefined;
+        },
+    );
+    strictEqual((await request(dashboard, admin)).status, 401);
+    deepStrictEqual(calls, []);
+    const Cookie = await signIn();
+    const view = async () =>
+        (await (await request(dashboard, { ...admin, Cookie })).json()) as Dashboard;
+    const visible = (await view()).accounts.filter((a) => a.roaming);
+    deepStrictEqual(
+        visible.map((a) => [a.email, a.roaming]),
+        [[LUCIE_EMAIL, status]],
+    );
+    stale = true;
+    deepStrictEqual(
+        (await view()).accounts.filter((a) => a.roaming),
+        [],
+    );
+    deepStrictEqual(calls, [PILOT_EMAIL, LUCIE_EMAIL, PILOT_EMAIL]);
+});
+
+void test('fresh admin dashboards merge group summaries by email without fetching signature bodies', async (t) => {
+    const employee = 'employee@example.test';
+    const syncedAt = '2026-12-17T11:00:00Z';
+    const loaded: RoamingStatus = {
+        state: 'ok',
+        automatic: true,
+        detailDigest: 'a'.repeat(64),
+        attemptedAt: syncedAt,
+        syncedAt,
+        snapshot: null,
+    };
+    const waiting: RoamingStatus = {
+        state: 'waiting',
+        automatic: true,
+        attemptedAt: null,
+        syncedAt: null,
+        snapshot: null,
+    };
+    let stale = false;
+    let lists = 0;
+    let details = 0;
+    const { request, signIn, store } = await fixture(
+        t,
+        () => Promise.resolve({ automatic: 0, manual: 0 }),
+        {
+            present(state) {
+                return {
+                    ...state,
+                    directory: { syncedAt, memberCount: 2, stale },
+                    accounts: [
+                        ...state.accounts,
+                        { ...state.accounts[0], email: employee, directoryOnly: true },
+                    ],
+                };
+            },
+        },
+        {
+            list() {
+                lists++;
+                return new Map([
+                    [employee, loaded],
+                    [PILOT_EMAIL, waiting],
+                    ['removed@example.test', { ...loaded, detailDigest: 'b'.repeat(64) }],
+                ]);
+            },
+            detail() {
+                details++;
+                throw new Error('Signature content must only be read on demand');
+            },
+        },
+    );
+    const before = store.dashboard();
+    strictEqual((await request(dashboard, admin)).status, 401);
+    const Cookie = await signIn();
+    strictEqual((await request(dashboard, { Cookie })).status, 403);
+    strictEqual(lists, 0);
+    const view = async () => {
+        const response = await request(dashboard, { ...admin, Cookie });
+        strictEqual(response.status, 200);
+        const body = await response.text();
+        doesNotMatch(body, /removed@example|b{64}|"signatures"|"preview"/);
+        return (JSON.parse(body) as Dashboard).accounts;
+    };
+    deepStrictEqual(
+        (await view()).map((account) => [account.email, account.roaming]),
+        [
+            [PILOT_EMAIL, waiting],
+            [FORMS_EMAIL, undefined],
+            [employee, loaded],
+        ],
+    );
+    stale = true;
+    strictEqual(
+        (await view()).some((account) => account.roaming),
+        false,
+    );
+    strictEqual(lists, 1);
+    strictEqual(details, 0);
+    deepStrictEqual(store.dashboard(), before);
+});
+
+void test('only an authenticated, same-origin admin can queue the exact PF test without publishing an add-in version', async (t) => {
+    const jobs: string[] = [];
+    const { request, signIn, store } = await fixture(
+        t,
+        undefined,
+        { present: (state) => state },
+        {
+            list: () => new Map(),
+            detail: () => undefined,
+            trial: {
+                status: () => ({ state: 'ready' }),
+                queue: (hash) => {
+                    jobs.push(hash);
+                },
+            },
+        },
+    );
+    const before = store.dashboard();
+    const path = '/api/v1/campaign/assign';
+    const body = { action: 'test-roaming-pf', email: LUCIE_EMAIL, digest: 'c'.repeat(64) };
+    const headers = { ...admin, Origin: origin, 'Content-Type': 'application/json' };
+    const payload = JSON.stringify(body);
+    strictEqual((await request(path, headers, 'POST', payload)).status, 401);
+    const auth = { ...headers, Cookie: await signIn() };
+    strictEqual(
+        (await request(path, { ...auth, Origin: 'https://example.test' }, 'POST', payload)).status,
+        403,
+    );
+    for (const change of [
+        { email: PILOT_EMAIL },
+        { digest: 'bad' },
+        { group: 'all' },
+        { html: 'bad' },
+        { action: 'start-roaming-pf' },
+        { action: 'restore-roaming-pf' },
+        { action: 'other' },
+    ]) {
+        strictEqual(
+            (await request(path, auth, 'POST', JSON.stringify({ ...body, ...change }))).status,
+            403,
+        );
+    }
+    deepStrictEqual(jobs, []);
+    strictEqual((await request(path, auth, 'POST', payload)).status, 200);
+    deepStrictEqual(jobs, [body.digest]);
+    deepStrictEqual(store.dashboard(), before);
+});
+
+void test('only the authorized Lucie campaign can switch defaults and restoration survives a manual end', async (t) => {
+    const calls: string[] = [];
+    const digest = 'd'.repeat(64);
+    const summary: RoamingStatus = {
+        state: 'ok',
+        attemptedAt: null,
+        syncedAt: null,
+        snapshot: null,
+        detailDigest: digest,
+    };
+    const campaign = { state: 'queued', endsAt: PF_END, offline: true, baseline: digest } as const;
+    const { request, signIn, store } = await fixture(
+        t,
+        undefined,
+        {
+            present(state) {
+                return {
+                    ...state,
+                    directory: { syncedAt: null, memberCount: 2, stale: false },
+                    accounts: [
+                        ...state.accounts,
+                        { ...state.accounts[0], email: LUCIE_EMAIL, directoryOnly: true },
+                    ],
+                };
+            },
+        },
+        {
+            list: () =>
+                new Map([
+                    [LUCIE_EMAIL, summary],
+                    [PILOT_EMAIL, summary],
+                ]),
+            detail: () => undefined,
+            campaign: {
+                status: () => campaign,
+                start: (hash) => calls.push('start ' + hash),
+                restore: (hash) => calls.push('restore ' + hash),
+            },
+            trial: {
+                status: () => ({ state: 'ready' }),
+                queue: () => calls.push('unexpected trial'),
+            },
+        },
+    );
+    const before = store.dashboard();
+    const path = '/api/v1/campaign/assign';
+    const headers = { ...admin, Origin: origin, 'Content-Type': 'application/json' };
+    const start = { action: 'start-roaming-pf', email: LUCIE_EMAIL, digest };
+    const restore = { ...start, action: 'restore-roaming-pf' };
+    const auth = { ...headers, Cookie: await signIn() };
+    const post = (body: object) => request(path, auth, 'POST', JSON.stringify(body));
+    for (const body of [start, restore]) {
+        const payload = JSON.stringify(body);
+        strictEqual((await request(path, headers, 'POST', payload)).status, 401);
+        strictEqual(
+            (await request(path, { ...auth, Origin: 'null' }, 'POST', payload)).status,
+            403,
+        );
+        strictEqual((await request(path + '?group=all', auth, 'POST', payload)).status, 403);
+        for (const extra of [
+            { email: PILOT_EMAIL },
+            { email: FORMS_EMAIL },
+            { digest: digest.toUpperCase() },
+            { digest: digest.slice(1) },
+            { digest: [digest] },
+            { revision: before.revision },
+            { group: 'all' },
+            { action: 'test-roaming-pf' },
+        ]) {
+            strictEqual((await post({ ...body, ...extra })).status, 403);
+        }
+    }
+    deepStrictEqual(calls, []);
+    const response = await post(start);
+    strictEqual(response.status, 200);
+    const view = (await response.json()) as Dashboard;
+    strictEqual(view.accounts[0].roaming?.pfCampaign, undefined);
+    deepStrictEqual(view.accounts[1].roaming?.pfCampaign, campaign);
+    strictEqual(view.accounts[1].roaming?.pfTrial, undefined);
+    deepStrictEqual(store.dashboard(), before);
+    store.change(before.revision, { action: 'end' });
+    const ended = store.dashboard();
+    strictEqual((await post(start)).status, 403);
+    strictEqual((await post(restore)).status, 200);
+    deepStrictEqual(calls, ['start ' + digest, 'restore ' + digest]);
+    deepStrictEqual(store.dashboard(), ended);
+});
+
+void test('group PF previews and commands require an exact same-origin administrator request and stay separate from assignments', async (t) => {
+    const calls: unknown[] = [];
+    const reads: string[] = [];
+    const digest = 'a'.repeat(64);
+    const original: RoamingSnapshot = {
+        digest,
+        createdAt: '2026-12-17T12:00:00Z',
+        newMessage: 'Private',
+        replyAndForward: '',
+        signatures: [],
+    };
+    const preview = { original, planned: { ...original, newMessage: 'Private PF 2027' } };
+    let stale = false;
+    const summary = () => ({
+        revision: 15 + calls.length,
+        endsAt: PF_END,
+        stale,
+        enabled: true,
+        ended: false,
+        rows: [
+            {
+                email: PILOT_EMAIL,
+                name: 'Pilot',
+                migrated: true,
+                digest,
+                member: true,
+                variant: 'cz' as const,
+                exchange: 'ready' as const,
+                state: 'active' as const,
+                approved: true,
+                verified: true,
+                connected: true,
+                selected: true,
+                manualStop: false,
+            },
+        ],
+    });
+    const { request, signIn, store } = await fixture(
+        t,
+        undefined,
+        {
+            present: (state) => ({
+                ...state,
+                directory: { stale, memberCount: 1, syncedAt: null },
+            }),
+        },
+        {
+            list: () => new Map(),
+            detail: () => undefined,
+            groupPf: {
+                dashboard: summary,
+                preview(hash) {
+                    reads.push(hash);
+                    return stale ? undefined : preview;
+                },
+                command: (body) => {
+                    calls.push(body);
+                },
+            },
+        },
+    );
+    const path = '/api/v1/campaign/assign';
+    const headers = { ...admin, Origin: origin, 'Content-Type': 'application/json' };
+    const marker = { 'X-Signature-Admin': '1;group-pf=' + digest };
+    const start = { action: 'group-pf', operation: 'start-group', revision: 15, targets: [] };
+    const payload = JSON.stringify(start);
+    strictEqual((await request(dashboard, marker)).status, 401);
+    strictEqual((await request(path, headers, 'POST', payload)).status, 401);
+    const auth = { ...headers, Cookie: await signIn() };
+    const detail = { ...auth, ...marker };
+    strictEqual((await request(dashboard, detail, 'HEAD')).status, 403);
+    strictEqual((await request(dashboard + '?extra=true', detail)).status, 403);
+    strictEqual((await request(dashboard, { ...detail, Origin: 'null' })).status, 403);
+    strictEqual(
+        (
+            await request(dashboard, {
+                ...detail,
+                'X-Signature-Admin': '1;group-pf=' + digest.toUpperCase(),
+            })
+        ).status,
+        403,
+    );
+    strictEqual((await request(path, detail, 'POST', payload)).status, 403);
+    strictEqual((await request(path, { ...auth, Origin: 'null' }, 'POST', payload)).status, 403);
+    strictEqual((await request(path + '?extra=true', auth, 'POST', payload)).status, 403);
+    const post = (body: object) => request(path, auth, 'POST', JSON.stringify(body));
+    const before = store.dashboard();
+    for (const extra of [{ action: 'unknown' }, { operation: 'stop' }, { action: null }]) {
+        strictEqual(
+            (await post({ ...extra, email: PILOT_EMAIL, revision: before.revision })).status,
+            403,
+        );
+    }
+    deepStrictEqual(reads, []);
+    deepStrictEqual(calls, []);
+    const response = await request(dashboard, detail);
+    strictEqual(response.headers.get('cache-control'), 'no-store');
+    deepStrictEqual(await response.json(), preview);
+    deepStrictEqual(reads, [digest]);
+    const mismatch = await request(dashboard, {
+        ...detail,
+        'X-Signature-Admin': '1;group-pf=' + 'b'.repeat(64),
+    });
+    strictEqual(mismatch.status, 404);
+    doesNotMatch(await mismatch.text(), /Private/);
+    const issued = (await (await post(start)).json()) as Dashboard;
+    deepStrictEqual(issued.groupPf, summary());
+    deepStrictEqual(store.dashboard(), before);
+    for (const target of [{ email: PILOT_EMAIL }, { group: before.accounts[0].group }]) {
+        const rejected = await post({ ...target, revision: before.revision });
+        strictEqual(rejected.status, 409);
+        match(await rejected.text(), /OM/);
+    }
+    stale = true;
+    store.change(before.revision, { action: 'end' });
+    const status = (await (await request(dashboard, auth)).json()) as Dashboard;
+    deepStrictEqual(status.groupPf, summary());
+    strictEqual((await request(dashboard, detail)).status, 404);
+    strictEqual((await post(start)).status, 403);
+    const stop = { ...start, operation: 'stop-group', revision: 16 };
+    strictEqual((await post(stop)).status, 200);
+    deepStrictEqual(calls, [start, stop]);
+});
+
+void test('a roaming digest grants no access without a valid same-origin admin GET and cannot authorize writes', async (t) => {
+    const snapshot: RoamingSnapshot = {
+        digest: 'c'.repeat(64),
+        createdAt: '2026-12-17T11:00:00Z',
+        newMessage: 'Example',
+        replyAndForward: '',
+        signatures: [
+            {
+                name: 'Example',
+                preview: '<p>Private</p>',
+                text: 'Private',
+                formats: ['htm', 'txt'],
+            },
+        ],
+    };
+    const reads: string[] = [];
+    let current = true;
+    const { request, signIn, store, advance } = await fixture(
+        t,
+        undefined,
+        {
+            present: (state) => ({
+                ...state,
+                directory: { syncedAt: snapshot.createdAt, memberCount: 1, stale: false },
+            }),
+        },
+        {
+            list: () => new Map(),
+            detail(digest) {
+                reads.push(digest);
+                return current ? snapshot : undefined;
+            },
+        },
+    );
+    const before = store.dashboard();
+    const value = '1;roaming=' + snapshot.digest;
+    const header = { 'X-Signature-Admin': value };
+    const guest = await request(dashboard, header);
+    strictEqual(guest.status, 401);
+    doesNotMatch(await guest.text(), /Private|c{64}/);
+    const Cookie = await signIn();
+    const headers = { Cookie, Origin: origin, ...header };
+    strictEqual((await request(dashboard, headers, 'HEAD')).status, 403);
+    strictEqual((await request(dashboard + '?extra=true', headers)).status, 403);
+    for (const invalid of [
+        { ...headers, Origin: 'https://other.example.test' },
+        { ...headers, 'Sec-Fetch-Site': 'cross-site' },
+        ...[value.slice(0, -1), value + 'd', value + ';extra', '1;roaming=' + 'C'.repeat(64)].map(
+            (bad) => ({ ...headers, 'X-Signature-Admin': bad }),
+        ),
+    ]) {
+        const denied = await request(dashboard, invalid);
+        strictEqual(denied.status, 403);
+        doesNotMatch(await denied.text(), /Private|c{64}/);
+    }
+    const path = '/api/v1/accounts/' + encodeURIComponent(PILOT_EMAIL) + '/versions';
+    const body = JSON.stringify({
+        revision: before.revision,
+        name: 'Test',
+        source: 'web',
+        newHtml: 'Example',
+        replyHtml: null,
+    });
+    const write = await request(
+        path,
+        { ...headers, 'Content-Type': 'application/json' },
+        'POST',
+        body,
+    );
+    strictEqual(write.status, 403);
+    strictEqual((await request('/auth/logout', headers, 'POST')).status, 403);
+    deepStrictEqual(reads, []);
+    const response = await request(dashboard, headers);
+    strictEqual(response.status, 200);
+    strictEqual(response.headers.get('cache-control'), 'no-store');
+    deepStrictEqual(await response.json(), snapshot);
+    const changed = 'd'.repeat(64);
+    const mismatch = await request(dashboard, {
+        ...headers,
+        'X-Signature-Admin': '1;roaming=' + changed,
+    });
+    strictEqual(mismatch.status, 404);
+    doesNotMatch(await mismatch.text(), /Private|c{64}/);
+    current = false;
+    const gone = await request(dashboard, headers);
+    strictEqual(gone.status, 404);
+    doesNotMatch(await gone.text(), /Private|c{64}/);
+    advance(1_800_000);
+    strictEqual((await request(dashboard, headers)).status, 401);
+    deepStrictEqual(reads, [snapshot.digest, changed, snapshot.digest]);
+    deepStrictEqual(store.dashboard(), before);
 });
 
 void test('a synced mailbox is visible only to the admin and never becomes a signature mutation target', async (t) => {

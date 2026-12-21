@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
 import { PILOT_EMAIL, type Dashboard } from '@outlook-signature-manager/shared';
 import { AccountList, ActivationDetails, History, Preview } from './Accounts.js';
-import { assignmentBlock, CampaignBanner, CampaignManager } from './Campaign.js';
+import { assignmentBlock, CampaignBanner, CampaignManager, managedInOutlook } from './Campaign.js';
 import { ActivityDetails, ActivityOverview, type ActivityFilter } from './Directory.js';
+import { GroupPf } from './GroupPf.js';
 import { PendingReview, ReviewChecks } from './Review.js';
+import { RoamingSignatures } from './RoamingSignatures.js';
 import { SignatureForm } from './SignatureForm.js';
 import {
     checkSession,
@@ -167,11 +169,13 @@ function Administration({ adminEmail, onSessionLost }: AdministrationProps) {
         if (!data || busy) return;
         setBusy(true);
         setError('');
+        // Roaming defaults are pinned to an archived snapshot, independent of the add-in revision.
+        const roaming = path === 'campaign/assign' && 'digest' in payload;
         try {
             setData(
                 await requestDashboard(
                     path,
-                    { ...payload, revision: data.revision },
+                    roaming ? payload : { ...payload, revision: data.revision },
                     onSessionLost,
                 ),
             );
@@ -179,7 +183,8 @@ function Administration({ adminEmail, onSessionLost }: AdministrationProps) {
             setModal(undefined);
             setNotice(message);
         } catch (reason) {
-            setError(reason instanceof Error ? reason.message : 'Změnu se nepodařilo uložit.');
+            const detail = reason instanceof Error ? reason.message : 'Změnu se nepodařilo uložit.';
+            setError(roaming ? detail + ' Před dalším pokusem obnovte přehled.' : detail);
         } finally {
             setBusy(false);
         }
@@ -219,7 +224,9 @@ function Administration({ adminEmail, onSessionLost }: AdministrationProps) {
 
     const { accounts } = data;
     const account = accounts.find((item) => item.email === email) ?? accounts[0];
+    const managed = managedInOutlook(account, data);
     const locked =
+        managed ||
         account.directoryOnly ||
         account.activation !== undefined ||
         (data.mode === 'demo' && account.email === PILOT_EMAIL);
@@ -232,7 +239,7 @@ function Administration({ adminEmail, onSessionLost }: AdministrationProps) {
         : versions.find((item) => item.id === (versionId || selected));
     const history = version?.id !== selected;
     const number = (id: string | null) => versions.findIndex((item) => item.id === id) + 1;
-    const assigned = !account.directoryOnly && !!baselineId && data.campaign.active;
+    const assigned = !managed && !account.directoryOnly && !!baselineId && data.campaign.active;
     const blocked = assignmentBlock(account, data);
     const saved = 'Verze byla uložena ke kontrole.';
     const allowPF =
@@ -279,6 +286,31 @@ function Administration({ adminEmail, onSessionLost }: AdministrationProps) {
             </header>
             <main className="wrap space-y-5 py-5" aria-busy={busy} data-mode={data.mode}>
                 <CampaignBanner data={data} manage={() => open('campaign')} />
+                {data.groupPf && (
+                    <GroupPf
+                        group={data.groupPf}
+                        accounts={accounts}
+                        busy={busy}
+                        onSessionLost={onSessionLost}
+                        submit={async (command) => {
+                            setBusy(true);
+                            setError('');
+                            try {
+                                // Group commands carry a separate revision and pinned backup hashes.
+                                setData(
+                                    await requestDashboard(
+                                        'campaign/assign',
+                                        command,
+                                        onSessionLost,
+                                    ),
+                                );
+                                setRefreshFailed(false);
+                            } finally {
+                                setBusy(false);
+                            }
+                        }}
+                    />
+                )}
                 {data.directory && (
                     <ActivityOverview
                         directory={data.directory}
@@ -293,7 +325,8 @@ function Administration({ adminEmail, onSessionLost }: AdministrationProps) {
                         pokus proběhne za minutu.
                     </p>
                 )}
-                {!account.directoryOnly &&
+                {!managed &&
+                    !account.directoryOnly &&
                     account.activation === undefined &&
                     data.mode === 'pilot' &&
                     data.campaign.active &&
@@ -326,7 +359,13 @@ function Administration({ adminEmail, onSessionLost }: AdministrationProps) {
                                 <div className="flex flex-wrap items-center gap-3">
                                     <h2>{account.name}</h2>
                                     {data.directory && (
-                                        <span className="muted">Záloha podpisu</span>
+                                        <span className="muted">
+                                            {managed && !account.directoryOnly
+                                                ? 'Archiv doplňku'
+                                                : account.roaming
+                                                  ? 'Verze pro doplněk'
+                                                  : 'Záloha podpisu'}
+                                        </span>
                                     )}
                                     <Status account={account} />
                                 </div>
@@ -374,7 +413,28 @@ function Administration({ adminEmail, onSessionLost }: AdministrationProps) {
                             </div>
                         )}
 
-                        {data.directory && <ActivityDetails account={account} />}
+                        {data.directory && <ActivityDetails account={account} managed={managed} />}
+                        {managed && !account.directoryOnly && (
+                            <p className="notice">
+                                Roamingový podpis spravujete v části PF 2027 v Outlooku. Doplněk už
+                                nevkládá starší verze podpisu.
+                            </p>
+                        )}
+                        {data.mode === 'pilot' && (
+                            <RoamingSignatures
+                                account={account}
+                                onSessionLost={onSessionLost}
+                                controls={{
+                                    busy,
+                                    submit: (action, digest) =>
+                                        void apply(
+                                            'campaign/assign',
+                                            { action, email: account.email, digest },
+                                            'Požadavek na změnu výchozího podpisu byl přijat.',
+                                        ),
+                                }}
+                            />
+                        )}
                         {account.directoryOnly && !version ? null : account.activation !==
                           undefined ? (
                             <ActivationDetails
@@ -427,7 +487,7 @@ function Administration({ adminEmail, onSessionLost }: AdministrationProps) {
                                 <Preview
                                     key={[version.id, assigned, allowPF, demoPreview].join('-')}
                                     version={version}
-                                    directoryOnly={account.directoryOnly}
+                                    directoryOnly={managed || account.directoryOnly}
                                     allowPF={data.campaign.active}
                                     initialPF={
                                         allowPF &&
@@ -448,7 +508,10 @@ function Administration({ adminEmail, onSessionLost }: AdministrationProps) {
                         )}
                         <footer className="flex flex-wrap items-center justify-between gap-3">
                             <p>
-                                <strong>PF 2027</strong> ·{' '}
+                                <strong>
+                                    {account.roaming?.pfCampaign ? 'PF 2027 v doplňku' : 'PF 2027'}
+                                </strong>{' '}
+                                ·{' '}
                                 {assigned
                                     ? 'Přiřazeno k verzi ' +
                                       number(baselineId) +

@@ -1,4 +1,5 @@
 import type { Account, Dashboard } from '@outlook-signature-manager/shared';
+import { CloudOverview } from './RoamingSignatures.js';
 import { prague } from './ui.js';
 
 const states = {
@@ -66,6 +67,7 @@ export function ActivityOverview({ directory, accounts, filter, select }: Activi
                     </button>
                 ))}
             </div>
+            <CloudOverview accounts={accounts} />
         </section>
     );
 }
@@ -75,7 +77,7 @@ export function ActivityBadge({ account }: { account: Account }) {
     return <span className={`status activity-${state}`}>{states[state]}</span>;
 }
 
-export function ActivityDetails({ account }: { account: Account }) {
+export function ActivityDetails({ account, managed }: { account: Account; managed?: boolean }) {
     const { activity } = account;
     return (
         <section className="mt-4 space-y-3 border-t border-slate-200 pt-4 text-sm">
@@ -105,19 +107,35 @@ export function ActivityDetails({ account }: { account: Account }) {
                     </dl>
                     <p className="muted">
                         Zobrazujeme pražský čas posledního ověřeného spojení se službou.
-                        {!account.directoryOnly && ' Samotné vložení podpisu ověřte v Outlooku.'}
+                        {!account.directoryOnly &&
+                            !managed &&
+                            ' Samotné vložení podpisu ověřte v Outlooku.'}
                     </p>
                 </>
             )}
             {account.directoryOnly && (
                 <>
-                    {account.backupUnavailable ? (
+                    {managed ? (
+                        <p className="notice">
+                            Výchozí podpisy a stav obnovy najdete v části PF 2027 v Outlooku.
+                            Doplněk sám PF nevkládá.
+                        </p>
+                    ) : account.roaming?.pfCampaign ? (
+                        <p className="notice">
+                            Výchozí podpis pro tuto schránku spravujete v části Cloudové podpisy v
+                            Outlooku.
+                            {account.backupUnavailable &&
+                                ' Samostatná záloha pro doplněk je nedostupná.'}
+                        </p>
+                    ) : account.backupUnavailable ? (
                         <p className="warning">Zálohu podpisu této schránky teď nelze načíst.</p>
                     ) : (
                         <p className="notice">
                             {account.versions.length
                                 ? 'Záloha čeká na kontrolu a je jen ke čtení. Původní podpis v Outlooku zůstává beze změny.'
-                                : 'Schránka je jen ke čtení. Při spuštění doplněk hlásí pouze připojení. Osobní podpis z Outlooku je potřeba importovat samostatně.'}
+                                : account.roaming
+                                  ? 'Schránka je jen ke čtení. Doplněk do zpráv nevkládá podpis ani PF.'
+                                  : 'Schránka je jen ke čtení. Přehled teď ukazuje pouze připojení. Zálohu pro schválení lze importovat samostatně.'}
                         </p>
                     )}
                     {activity && !activity.automaticAt && (

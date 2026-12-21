@@ -14,6 +14,7 @@ interface Member {
     oid: string;
     email: string;
     name: string;
+    inGroup: boolean;
 }
 
 interface SyncOptions {
@@ -37,7 +38,12 @@ function member(value: Record<string, unknown>): Member {
     assertValid(typeof id === 'string');
     if (typeof mail !== 'string' || typeof displayName !== 'string')
         throw new SyncError('Directory sync: incomplete member profile');
-    return { oid: id.toLowerCase(), email: mail.trim().toLowerCase(), name: displayName.trim() };
+    return {
+        oid: id.toLowerCase(),
+        email: mail.trim().toLowerCase(),
+        name: displayName.trim(),
+        inGroup: true,
+    };
 }
 
 export async function syncDirectory(
@@ -136,7 +142,7 @@ export async function syncDirectory(
         ]) {
             const user = members.get(direct.oid);
             if (user) assertValid(user.email === direct.email);
-            else members.set(direct.oid, direct);
+            else members.set(direct.oid, { ...direct, inGroup: false });
         }
         const syncedAt = new Date().toISOString();
         const roster = { groupId, syncedAt, memberCount, members: [...members.values()] };

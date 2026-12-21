@@ -1,7 +1,14 @@
 import type { Server } from 'node:http';
+import { PILOT_EMAIL } from '@outlook-signature-manager/shared';
+import { lucieTrial } from './roaming/archive.js';
 
 import { createApp } from './app.js';
-import { getBooleanEnv, getOptionalEnv } from './config/env.js';
+import { getBooleanEnv, getOptionalEnv, getRequiredEnv } from './config/env.js';
+import { campaignServices, groupSync, monitorCampaign, roamingSync } from './roaming/sync.js';
+import { groupSettings, ownsPilot } from './roaming/groupJobs.js';
+import { groupExchange } from './roaming/groupExchange.js';
+import { groupWorker, monitorGroup } from './roaming/groupWorker.js';
+import { pfCampaign } from './roaming/pfCampaign.js';
 import { logger } from './logger.js';
 import { databasePath, SignatureStore } from './signatures/store.js';
 import { pilotAuthenticator } from './signatures/identity.js';
@@ -31,7 +38,50 @@ const directory =
     addinOnly && process.env.SIGNATURE_DIRECTORY
         ? new MailboxDirectory(process.env.SIGNATURE_DIRECTORY, 'writer')
         : undefined;
-const app = createApp(store, authenticate, undefined, directory);
+const folder = addinOnly && authenticate && process.env.ROAMING_DIRECTORY;
+const trial = folder && lucieTrial(folder);
+const campaignActive = () => store.dashboard().campaign.active;
+const campaign =
+    folder && getBooleanEnv('ROAMING_GROUP_ENABLED')
+        ? pfCampaign(folder, getRequiredEnv('SIGNATURE_DIRECTORY'), campaignActive)
+        : undefined;
+const stopMonitor = campaign && monitorCampaign(campaign);
+const settings =
+    folder && getBooleanEnv('ROAMING_GROUP_ENABLED')
+        ? groupSettings(folder, getRequiredEnv('SIGNATURE_DIRECTORY'), campaignActive)
+        : undefined;
+const worker =
+    settings &&
+    groupWorker(settings, {
+        ...campaignServices(),
+        exception: groupExchange(getRequiredEnv('ROAMING_GROUP_EXCHANGE_DIRECTORY')),
+    });
+const stopGroup = worker && monitorGroup(worker);
+const imports = !folder
+    ? undefined
+    : getBooleanEnv('ROAMING_GROUP_ENABLED')
+      ? {
+            ownsPilot: settings && (() => ownsPilot(settings)),
+            group: groupSync(
+                folder,
+                getRequiredEnv('SIGNATURE_DIRECTORY'),
+                undefined,
+                undefined,
+                Date.now,
+                campaignActive,
+                campaign,
+                worker,
+            ),
+        }
+      : {
+            pilot: roamingSync({
+                directory: folder,
+                oid: getRequiredEnv('ADDIN_PILOT_OID'),
+                email: PILOT_EMAIL,
+            }),
+            trial: trial ? roamingSync(trial) : undefined,
+        };
+const app = createApp(store, authenticate, undefined, directory, imports);
 
 const server = app.listen(port, '127.0.0.1', () => {
     // The Windows service publishes TLS with HTTP.sys and keeps the private key
@@ -54,6 +104,8 @@ async function shutdown(reason: string, server: Server): Promise<void> {
     }
 
     isShuttingDown = true;
+    stopMonitor?.();
+    stopGroup?.();
 
     logger.info({ reason }, 'Server shutting down');
 

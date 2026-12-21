@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
     PF_HTML,
+    PF_SK_URL,
+    PF_URL,
     SOURCES,
     type SignatureInput,
     type SignatureVersion,
@@ -40,12 +42,8 @@ export function inputFrom(body: Record<string, unknown>): SignatureInput {
 const length = /^(?:0|\d+(?:\.\d+)?(?:px|pt|em|%))$/i;
 const color = /^(?:#[a-f\d]{3,8}|[a-z]+|rgba?\([\d.,%\s]+\))$/i;
 
-function preview(html: string | null): string | null {
-    if (html === null) return null;
-    if (!html.trim() || html.includes('\uFFFD') || /data-hagemann-pf|\/pf\/pf\.gif/i.test(html)) {
-        throw new Problem(422, 'Zkontrolujte kódování a vložte samostatný osobní podpis bez PF.');
-    }
-    const clean = sanitize(html, {
+function sanitizePreview(html: string, mode: 'publish' | 'archive' | 'logo'): string {
+    return sanitize(html, {
         allowedTags: [
             'a',
             'b',
@@ -76,7 +74,7 @@ function preview(html: string | null): string | null {
         allowedAttributes: {
             '*': ['style', 'align', 'valign', 'width', 'height', 'title'],
             img: ['src', 'alt', 'border'],
-            a: ['href'],
+            a: mode === 'archive' ? [] : ['href'],
             font: ['size', 'color', 'face'],
             table: ['cellpadding', 'cellspacing', 'border', 'role'],
             td: ['colspan', 'rowspan'],
@@ -103,17 +101,59 @@ function preview(html: string | null): string | null {
                 'margin-left': [length],
                 'margin-right': [length],
                 padding: [/^[\d .pxt%]+$/],
-                margin: [/^[\d .pxt%]+$/],
+                // Outlook emits zero margins in mixed units such as "0px 0cm".
+                margin: [/^[\d .pxt%]+$/, /^0(?:cm|px)?(?: 0(?:cm|px)?){0,3}$/],
+                'text-indent': [/^0(?:px|cm)?$/],
                 'border-collapse': [/^collapse$/],
                 border: [/^0$/],
                 display: [/^(?:inline|block|inline-block)$/],
             },
         },
         transformTags: {
-            img(tagName, attribs) {
-                const src = attribs.src?.trim() ?? '';
+            a(tagName, attribs) {
+                const url = attribs.href;
+                if (
+                    mode === 'logo' &&
+                    url !== undefined &&
+                    (!/^(?:https?:\/\/|mailto:|tel:)\S+$/i.test(url) ||
+                        !URL.canParse(url) ||
+                        new URL(url).username ||
+                        new URL(url).password)
+                )
+                    throw new Problem(422, 'Neplatný odkaz v podpisu.');
+                return { tagName, attribs };
+            },
+            img(tagName, attribs): sanitize.Tag {
+                if (mode === 'logo') {
+                    if (!/^data:image\/png;base64,[a-z\d+/]+={0,2}$/i.test(attribs.src ?? ''))
+                        throw new Problem(422, 'Chybí vložené logo PNG.');
+                    // Outlook emits image attributes in this order on read-back.
+                    const ordered: Record<string, string> = {};
+                    for (const key of ['src', 'width', 'height', 'alt', 'border']) {
+                        if (Object.hasOwn(attribs, key)) ordered[key] = attribs[key];
+                    }
+                    return { tagName, attribs: { ...ordered, ...attribs } };
+                }
+                const raw = attribs.src?.trim() ?? '';
+                const src =
+                    mode === 'archive'
+                        ? raw.replace(/^data:image\/jpg;base64,/i, 'data:image/jpeg;base64,')
+                        : raw;
                 if (/^data:image\/(?:jpeg|png|gif);base64,[a-z\d+/=\s]+$/i.test(src)) {
                     attribs.src = src.replace(/\s/g, '');
+                } else if (mode === 'archive') {
+                    if (src === PF_URL || src === PF_SK_URL) {
+                        return {
+                            tagName,
+                            attribs: {
+                                src,
+                                width: '600',
+                                height: '240',
+                                alt: 'PF HAGEMANN 2027',
+                            },
+                        };
+                    }
+                    return { tagName: 'span', attribs: {}, text: attribs.alt };
                 } else {
                     if (
                         !/^https:\/\//i.test(src) ||
@@ -128,7 +168,7 @@ function preview(html: string | null): string | null {
                     const url = new URL(src);
                     if (
                         url.hostname.toLowerCase().replace(/^www\./, '') === 'hagemann.cz' &&
-                        /\/pf\/pf\.gif$/i.test(decodeURIPath(url.pathname))
+                        /\/pf\/(?:pf|sk)\.gif$/i.test(decodeURIPath(url.pathname))
                     ) {
                         throw new Problem(
                             422,
@@ -140,7 +180,34 @@ function preview(html: string | null): string | null {
             },
         },
     }).trim();
-    if (!clean.replace(/<[^>]*>|&nbsp;|\s/g, '') && !clean.includes('<img ')) {
+}
+
+function hasContent(clean: string): boolean {
+    return clean.includes('<img ') || !!clean.replace(/<[^>]*>|&nbsp;|\s/g, '');
+}
+
+// Archive previews never enter the publishing workflow.
+export function roamingPreview(html: string): string {
+    const clean = sanitizePreview(html, 'archive');
+    return hasContent(clean) ? clean : '';
+}
+
+// Keep the archive's visible formatting, with the original safe links for Outlook.
+export function logoCopyMarkup(html: string): string {
+    return sanitizePreview(html, 'logo').replace(/<(img|br|hr)([^<>]*) \/>/gi, '<$1$2>');
+}
+
+function preview(html: string | null): string | null {
+    if (html === null) return null;
+    if (
+        !html.trim() ||
+        html.includes('\uFFFD') ||
+        /data-hagemann-pf|\/pf\/(?:pf|sk)\.gif/i.test(html)
+    ) {
+        throw new Problem(422, 'Zkontrolujte kódování a vložte samostatný osobní podpis bez PF.');
+    }
+    const clean = sanitizePreview(html, 'publish');
+    if (!hasContent(clean)) {
         throw new Problem(422, 'Po odstranění nepodporovaného obsahu je podpis prázdný.');
     }
     if (clean.length + PF_HTML.length > 30_000) {

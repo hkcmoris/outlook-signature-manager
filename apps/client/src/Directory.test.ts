@@ -3,7 +3,12 @@ import { doesNotMatch, match, strictEqual } from 'node:assert/strict';
 import { test } from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { PF_END, type Account, type Dashboard } from '@outlook-signature-manager/shared';
+import {
+    LUCIE_EMAIL,
+    PF_END,
+    type Account,
+    type Dashboard,
+} from '@outlook-signature-manager/shared';
 import { ActivityDetails, ActivityOverview, activityState } from './Directory.js';
 import { AccountList, History, Preview } from './Accounts.js';
 import { assignmentBlock, CampaignBanner, CampaignManager } from './Campaign.js';
@@ -59,6 +64,73 @@ void test('the latest authenticated contacts distinguish automatic launch from m
     doesNotMatch(render(member), /button|iframe|Importovat|Přiřadit PF/);
     match(render(unavailable), /Nedostupné/);
     doesNotMatch(render(unavailable), /Bez záznamu|Čeká na potvrzení/);
+});
+
+void test('all enabled directory members remain read-only without claiming connection-only reporting', () => {
+    const render = (account: Account) =>
+        renderToStaticMarkup(createElement(ActivityDetails, { account }));
+    const enabled: Account = {
+        ...member,
+        email: LUCIE_EMAIL,
+        roaming: { state: 'waiting', attemptedAt: null, syncedAt: null, snapshot: null },
+    };
+    const details = render(enabled);
+    match(details, /jen ke čtení/);
+    match(details, /nevkládá podpis ani PF/);
+    doesNotMatch(details, /pouze připojení|importovat samostatně|<button/);
+    match(render({ ...member, email: LUCIE_EMAIL }), /pouze připojení/);
+    const other = render({ ...member, roaming: enabled.roaming });
+    match(other, /nevkládá podpis ani PF/);
+    doesNotMatch(other, /pouze připojení|importovat samostatně|<button/);
+    const campaign = render({
+        ...enabled,
+        backupUnavailable: true,
+        roaming: {
+            ...enabled.roaming!,
+            pfCampaign: { state: 'active', offline: true, endsAt: PF_END },
+        },
+    });
+    match(campaign, /Cloudové podpisy v Outlooku/);
+    match(campaign, /záloha pro doplněk je nedostupná/);
+    doesNotMatch(campaign, /jen ke čtení/);
+});
+
+void test('cloud progress and list states count only enabled mailboxes independently of activation and approval', () => {
+    const base = { automatic: true, attemptedAt: null, syncedAt: null, snapshot: null };
+    const members: Account[] = [
+        { ...member, roaming: { ...base, state: 'ok', detailDigest: 'a'.repeat(64) } },
+        { ...manual, roaming: { ...base, state: 'waiting' } },
+        { ...pilot, roaming: { ...base, state: 'error' } },
+        { ...unavailable, roaming: { ...base, state: 'consent' } },
+        { ...member, email: 'direct@example.test' },
+    ];
+    const overview = renderToStaticMarkup(
+        createElement(ActivityOverview, {
+            directory,
+            accounts: members,
+            filter: 'all',
+            select: () => {},
+        }),
+    );
+    match(overview, /Načteno 1 z 4/);
+    match(overview, /Čeká 1/);
+    match(overview, /Chybí souhlas 1/);
+    match(overview, /Chyba 1/);
+    const list = renderToStaticMarkup(
+        createElement(AccountList, {
+            accounts: members,
+            selected: members[0],
+            activityFilter: 'all',
+            select: () => {},
+        }),
+    );
+    match(list, /Outlook · Načteno<.*Čeká na potvrzení<.*Verze · Chybí/);
+    match(list, /Outlook · Chyba<.*Automaticky<.*Verze · Ověřeno/);
+    match(list, /Outlook · Chybí souhlas</);
+    match(list, /Outlook · Čeká</);
+    strictEqual(list.match(/class="cloud-state /g)?.length, 4);
+    strictEqual(list.match(/option value="cloud-[a-z]+">Outlook · [^<]+ \(1\)/g)?.length, 4);
+    doesNotMatch(list, /aaaa|iframe/);
 });
 
 void test('a directory backup has read-only history and a sanitized preview without PF', () => {

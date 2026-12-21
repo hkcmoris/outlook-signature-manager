@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 
-import { adminRouter } from '../routes/signatureRouter.js';
+import { adminRouter, type ReadStatus } from '../routes/signatureRouter.js';
 import { Problem } from '../signatures/html.js';
 import type { SignatureStore } from '../signatures/store.js';
 import type { AdminIdentity } from './entra.js';
@@ -52,6 +52,7 @@ export function createAdminApp(
     clock: () => number = Date.now,
     readActivation?: ReadActivation,
     directory?: Pick<MailboxDirectory, 'present'>,
+    readRoaming?: ReadStatus,
 ): Express {
     if (store.addinOnly) throw new Error('Administration requires a writable signature store');
     const app = express();
@@ -154,9 +155,20 @@ export function createAdminApp(
             res.sendStatus(401);
             return;
         }
-        if (!sameOrigin(req) || req.get('X-Signature-Admin') !== '1') {
+        // HTTP.sys only forwards this custom header on the existing dashboard route.
+        // Keep the same origin and session checks for single-snapshot reads.
+        const marker = req.get('X-Signature-Admin');
+        const detail =
+            req.method === 'GET' && req.originalUrl === '/api/v1/dashboard'
+                ? marker?.match(/^1;(roaming|group-pf)=([a-f0-9]{64})$/)
+                : undefined;
+        if (!sameOrigin(req) || (marker !== '1' && !detail)) {
             res.sendStatus(403);
             return;
+        }
+        if (detail) {
+            if (detail[1] === 'group-pf') res.locals.groupPfDigest = detail[2];
+            else res.locals.roamingDigest = detail[2];
         }
         next();
     }
@@ -167,7 +179,7 @@ export function createAdminApp(
         res.sendStatus(204);
     });
     app.all('/api/v1/signature', (_req, res) => res.sendStatus(404));
-    app.use('/api/v1', authenticated, adminRouter(store, readActivation, directory));
+    app.use('/api/v1', authenticated, adminRouter(store, readActivation, directory, readRoaming));
     app.use((_req, res) => res.sendStatus(404));
     app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
         // Never log a callback URL, cookie, login failure or signature content.

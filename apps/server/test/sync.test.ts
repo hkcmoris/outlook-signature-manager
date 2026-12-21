@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { FORMS_EMAIL, PILOT_EMAIL } from '@outlook-signature-manager/shared';
 import { syncDirectory } from '../src/admin/sync.js';
-import { groupId } from '../src/signatures/directory.js';
+import { groupId, groupMembers } from '../src/signatures/directory.js';
 
 const pilot = '11111111-1111-1111-1111-111111111111';
 const forms = '22222222-2222-2222-2222-222222222222';
@@ -81,16 +81,40 @@ void test('sync reads all direct user pages, merges assigned pilots and stores o
         syncedAt: result.syncedAt,
         memberCount: 2,
         members: [
-            { oid: employee, email: 'test@example.org', name: 'Example' },
-            { oid: pilot, email: PILOT_EMAIL, name: 'Pilot' },
-            { oid: forms, email: FORMS_EMAIL, name: 'Formuláře HAGEMANN' },
+            { oid: employee, email: 'test@example.org', name: 'Example', inGroup: true },
+            { oid: pilot, email: PILOT_EMAIL, name: 'Pilot', inGroup: true },
+            { oid: forms, email: FORMS_EMAIL, name: 'Formuláře HAGEMANN', inGroup: false },
         ],
     });
+    deepStrictEqual(
+        groupMembers(folder, Date.now()),
+        new Map([
+            ['test@example.org', { oid: employee, name: 'Example' }],
+            [PILOT_EMAIL, { oid: pilot, name: 'Pilot' }],
+        ]),
+    );
     const empty = await run(token, { '@odata.count': 0, value: [] });
     strictEqual(empty.memberCount, 0);
     strictEqual(empty.total, 2);
     strictEqual(contents().includes('test@example.org'), false);
+    deepStrictEqual(groupMembers(folder, Date.now()), new Map());
     deepStrictEqual(readdirSync(folder), ['roster.json']);
+});
+
+void test('the two supplemental mailboxes can independently join and leave the group', async (t) => {
+    const { run, folder } = fixture(t);
+    const both = [
+        { ...user, id: forms, mail: FORMS_EMAIL },
+        { ...user, id: pilot, mail: PILOT_EMAIL },
+    ];
+    for (const value of [both, [both[0]], [both[1]], []]) {
+        const result = await run(token, { '@odata.count': value.length, value });
+        strictEqual(result.total, 2);
+        deepStrictEqual(
+            groupMembers(folder, Date.now()),
+            new Map(value.map(({ id, mail }) => [mail, { oid: id, name: 'Example' }])),
+        );
+    }
 });
 
 void test('foreign continuations, repeated pages, incomplete and inconsistent profiles retain the last snapshot', async (t) => {

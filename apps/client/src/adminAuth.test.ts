@@ -8,6 +8,7 @@ import {
     authMessages,
     checkSession,
     logout,
+    requestCloudSnapshot,
     requestDashboard,
     requiresSession,
     type Session,
@@ -95,4 +96,79 @@ void test('logout posts with the same-origin session and admin header', async ()
         return Promise.resolve(new Response(null, { status: 204 }));
     });
     await rejects(logout(() => Promise.resolve(new Response(null, { status: 500 }))));
+});
+
+void test('the cloud preview uses only the pinned digest and the same-origin admin session', async () => {
+    const digest = '0e'.repeat(32);
+    const signal = new AbortController().signal;
+    const copy = {
+        digest,
+        signatures: [],
+        newMessage: '',
+        replyAndForward: '',
+        createdAt: '2026-12-17T12:00:00Z',
+    };
+    const snapshot = await requestCloudSnapshot(digest, signal, undefined, (path, options) => {
+        strictEqual(path, '/api/v1/dashboard');
+        strictEqual(options?.method, 'GET');
+        strictEqual(options?.credentials, 'same-origin');
+        strictEqual(options?.cache, 'no-store');
+        strictEqual(options?.redirect, 'error');
+        strictEqual(options?.body, undefined);
+        strictEqual(new Headers(options?.headers).get('X-Signature-Admin'), '1;roaming=' + digest);
+        return Promise.resolve(Response.json(copy));
+    });
+    deepStrictEqual(snapshot, copy);
+    for (const invalid of ['a'.repeat(63), digest + 'a', 'user@example.test', 'Z'.repeat(64)]) {
+        await rejects(
+            requestCloudSnapshot(invalid, signal, undefined, () => {
+                throw new Error('Invalid request sent');
+            }),
+            /Invalid snapshot identifier/,
+        );
+    }
+    for (const response of [
+        new Response(null, { status: 404 }),
+        Response.json({ ...copy, digest: 'c'.repeat(64) }),
+        Response.json({ accounts: [] }),
+    ]) {
+        await rejects(
+            requestCloudSnapshot(digest, signal, undefined, () => Promise.resolve(response)),
+            /Snapshot unavailable|Unexpected snapshot/,
+        );
+    }
+});
+
+void test('expired preview requests lock the workspace and switching away ignores stale replies', async () => {
+    for (const status of [200, 401, 403]) {
+        for (const cancel of [true, false]) {
+            const controller = new AbortController();
+            const digest = '2'.repeat(64);
+            let lost: Session | undefined;
+            const result = requestCloudSnapshot(
+                digest,
+                controller.signal,
+                (session) => {
+                    lost = session;
+                },
+                () => {
+                    if (cancel) controller.abort();
+                    return Promise.resolve(Response.json({ digest, signatures: [] }, { status }));
+                },
+            );
+            if (cancel) {
+                await rejects(result, { name: 'AbortError' });
+                strictEqual(lost, undefined);
+            } else if (status === 200) {
+                strictEqual((await result).digest, digest);
+                strictEqual(lost, undefined);
+            } else {
+                await rejects(result);
+                deepStrictEqual(lost, {
+                    authenticated: false,
+                    reason: status === 401 ? 'expired' : 'denied',
+                });
+            }
+        }
+    }
 });

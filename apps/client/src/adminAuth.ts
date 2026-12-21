@@ -1,4 +1,4 @@
-import type { Dashboard } from '@outlook-signature-manager/shared';
+import type { Dashboard, GroupPfPreview, RoamingSnapshot } from '@outlook-signature-manager/shared';
 
 export const authMessages = {
     denied: 'Tento účet nemá oprávnění ke správě podpisů. Přihlaste se účtem správce.',
@@ -62,6 +62,83 @@ export async function logout(send = fetch): Promise<void> {
     if (response.status !== 204 && response.status !== 401) throw new Error('Logout failed');
 }
 
+function checkAdminSession(response: Response, onSessionLost?: (session: Session) => void) {
+    if (onSessionLost && (response.status === 401 || response.status === 403)) {
+        const reason = response.status === 401 ? 'expired' : 'denied';
+        onSessionLost({ authenticated: false, reason });
+        throw new Error(authMessages[reason]);
+    }
+}
+
+async function requestDigest(
+    kind: 'roaming' | 'group-pf',
+    digest: string,
+    signal: AbortSignal,
+    onSessionLost?: (session: Session) => void,
+    send = fetch,
+): Promise<unknown> {
+    if (!/^[\da-f]{64}$/.test(digest)) throw new Error('Invalid snapshot identifier');
+    signal.throwIfAborted();
+    const response = await send('/api/v1/dashboard', {
+        method: 'GET',
+        headers: { 'X-Signature-Admin': '1;' + kind + '=' + digest },
+        credentials: 'same-origin',
+        redirect: 'error',
+        cache: 'no-store',
+        signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+    });
+    signal.throwIfAborted();
+    checkAdminSession(response, onSessionLost);
+    if (response.status !== 200) throw new Error('Snapshot unavailable');
+    const result: unknown = await response.json();
+    signal.throwIfAborted();
+    return result;
+}
+
+export async function requestCloudSnapshot(
+    digest: string,
+    signal: AbortSignal,
+    onSessionLost?: (session: Session) => void,
+    send = fetch,
+): Promise<RoamingSnapshot> {
+    const result = (await requestDigest(
+        'roaming',
+        digest,
+        signal,
+        onSessionLost,
+        send,
+    )) as RoamingSnapshot;
+    if (result?.digest !== digest || !Array.isArray(result.signatures)) {
+        throw new Error('Unexpected snapshot');
+    }
+    return result;
+}
+
+export async function requestGroupPfPreview(
+    digest: string,
+    signal: AbortSignal,
+    onSessionLost?: (session: Session) => void,
+    send = fetch,
+): Promise<GroupPfPreview> {
+    const result = (await requestDigest(
+        'group-pf',
+        digest,
+        signal,
+        onSessionLost,
+        send,
+    )) as GroupPfPreview;
+    if (
+        result?.original?.digest !== digest ||
+        !Array.isArray(result.original.signatures) ||
+        (result.planned !== null &&
+            (result.planned?.digest !== result.original.digest ||
+                !Array.isArray(result.planned.signatures)))
+    ) {
+        throw new Error('Unexpected snapshot');
+    }
+    return result;
+}
+
 export async function requestDashboard(
     path: string,
     body?: object,
@@ -73,13 +150,11 @@ export async function requestDashboard(
         headers: { 'X-Signature-Admin': '1', 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
         cache: 'no-store',
+        credentials: 'same-origin',
+        redirect: 'error',
         signal: AbortSignal.timeout(15000),
     });
-    if (onSessionLost && (response.status === 401 || response.status === 403)) {
-        const reason = response.status === 401 ? 'expired' : 'denied';
-        onSessionLost({ authenticated: false, reason });
-        throw new Error(authMessages[reason]);
-    }
+    checkAdminSession(response, onSessionLost);
     if (!response.ok) {
         const problem = (await response.json()) as { error?: { message?: string } };
         throw new Error(problem.error?.message ?? 'Požadavek selhal (' + response.status + ').');

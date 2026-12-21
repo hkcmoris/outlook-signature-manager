@@ -7,6 +7,7 @@ import {
 } from '@outlook-signature-manager/shared';
 import { backupState, Icon, prague, sources, Status, statuses } from './ui.js';
 import { ActivityBadge, activityState, type ActivityFilter } from './Directory.js';
+import { cloudStates, CloudStatus } from './RoamingSignatures.js';
 
 interface AccountListProps {
     accounts: Account[];
@@ -24,8 +25,11 @@ export function AccountList({ accounts, selected, select, activityFilter }: Acco
             : accounts;
     const filtered = subset.filter((account) => {
         const text = [account.name, account.email, account.group].join(' ').toLowerCase();
-        const matches =
-            filter === 'conflict' ? account.conflict : !filter || backupState(account) === filter;
+        const matches = filter.startsWith('cloud-')
+            ? filter === 'cloud-' + account.roaming?.state
+            : filter === 'conflict'
+              ? account.conflict
+              : !filter || backupState(account) === filter;
         return matches && text.includes(query.trim().toLowerCase());
     });
 
@@ -61,6 +65,16 @@ export function AccountList({ accounts, selected, select, activityFilter }: Acco
                         })}
                         {(filter === 'conflict' || subset.some((a) => a.conflict)) && (
                             <option value="conflict">Konflikt</option>
+                        )}
+                        {(filter.startsWith('cloud-') || subset.some((a) => a.roaming)) && (
+                            <optgroup label="Cloudové podpisy">
+                                {Object.entries(cloudStates).map(([state, { short }]) => (
+                                    <option key={state} value={'cloud-' + state}>
+                                        Outlook · {short} (
+                                        {subset.filter((a) => a.roaming?.state === state).length})
+                                    </option>
+                                ))}
+                            </optgroup>
                         )}
                     </select>
                 </div>
@@ -99,12 +113,13 @@ export function AccountList({ accounts, selected, select, activityFilter }: Acco
                         <span className="min-w-0">
                             <strong className="block truncate">{account.name}</strong>
                             <span className="muted block truncate">{account.email}</span>
+                            {account.roaming && <CloudStatus roaming={account.roaming} />}
                         </span>
                         {activityFilter ? (
                             <span className="activity-labels">
                                 <ActivityBadge account={account} />
                                 <span className="muted">
-                                    Záloha ·{' '}
+                                    {account.roaming ? 'Verze' : 'Záloha'} ·{' '}
                                     {account.conflict ? 'Konflikt' : statuses[backupState(account)]}
                                 </span>
                             </span>

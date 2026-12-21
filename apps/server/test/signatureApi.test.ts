@@ -7,6 +7,7 @@ import { test, type TestContext } from 'node:test';
 import { generateKeyPair, SignJWT, type JWTPayload } from 'jose';
 import {
     FORMS_EMAIL,
+    LUCIE_EMAIL,
     PF_END,
     PF_HTML,
     PILOT_EMAIL,
@@ -17,6 +18,9 @@ import { createHandler, type ComposeItem } from '../src/addin/handler.js';
 import { getBooleanEnv } from '../src/config/env.js';
 import { groupId, MailboxDirectory } from '../src/signatures/directory.js';
 import { pilotAuthenticator, type Authenticate } from '../src/signatures/identity.js';
+import { lucieTrial, trialStatus } from '../src/roaming/archive.js';
+import { ConsentRequired } from '../src/roaming/obo.js';
+import { groupSync, roamingSync } from '../src/roaming/sync.js';
 import { SignatureStore } from '../src/signatures/store.js';
 
 const admin = { 'X-Signature-Admin': '1', 'Content-Type': 'application/json' };
@@ -29,9 +33,19 @@ async function serve(
     store: SignatureStore,
     auth?: Authenticate,
     assets?: string,
-    directory?: MailboxDirectory,
+    directory?: Pick<MailboxDirectory, 'record'>,
+    onAuto?: (token: string, oid: string) => void,
+    trial?: (token: string, oid: string) => void | Promise<void>,
+    group?: ReturnType<typeof groupSync>,
+    ownsPilot?: () => boolean,
 ) {
-    const server = createApp(store, auth, assets, directory).listen(0, '127.0.0.1');
+    const server = createApp(
+        store,
+        auth,
+        assets,
+        directory,
+        group ? { group, ownsPilot } : onAuto ? { pilot: onAuto, trial } : undefined,
+    ).listen(0, '127.0.0.1');
     t.after(async () => {
         server.close();
         await once(server, 'close');
@@ -53,6 +67,7 @@ async function serve(
 void test('server flags reject invalid values instead of silently enabling the admin server', () => {
     for (const name of [
         'ADDIN_ONLY',
+        'ROAMING_GROUP_ENABLED',
         'PF_EXCHANGE_CLEARED',
         'ADMIN_FORMS_PILOT',
         'PF_FORMS_EXCHANGE_CLEARED',
@@ -256,6 +271,337 @@ void test('Entra validation binds the delegated Office token to one tenant, API 
     const forged = await sign({}, (await generateKeyPair('RS256')).privateKey);
     strictEqual(await auth(forged, observe), false);
     deepStrictEqual(observed, []);
+});
+
+void test('only an exact automatic pilot launch starts a background read, independently of the directory', async (t) => {
+    const { tid, aud, oid, probeId, employeeId, sign, resolver } = await officeTokens();
+    const dir = mkdtempSync(join(tmpdir(), 'signature-auto-'));
+    const path = join(dir, 'pilot.sqlite');
+    const initial = new SignatureStore('pilot', path);
+    const pending = initial.change(0, {
+        action: 'import',
+        email,
+        input: { ...sample, source: 'web' },
+    });
+    initial.change(1, { action: 'verify', email, version: pending.accounts[0].versions[0].id });
+    initial.close();
+    const store = new SignatureStore('pilot', path, false, undefined, true);
+    const verify = pilotAuthenticator(tid, aud, oid, resolver, probeId)!;
+    const auth: Authenticate = (token, observe) =>
+        token === 'no-oid' ? Promise.resolve('pilot') : verify(token, observe);
+    const calls: [string, string][] = [];
+    const onAuto = (token: string, verified: string) => {
+        calls.push([token, verified]);
+        throw new Error('private');
+    };
+    const { base } = await serve(t, store, auth, undefined, undefined, onAuto);
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const owner = await sign({});
+    const query = 'mode=new&launch=auto&sender=' + email;
+    const get = (params: string, token = owner, method = 'GET') =>
+        fetch(base + '/signature?' + params, {
+            method,
+            headers: { Authorization: 'Bearer ' + token },
+        });
+    for (const other of [
+        'no-oid',
+        'invalid',
+        await sign({ oid: probeId }),
+        await sign({ oid: employeeId, preferred_username: email }),
+        await sign({ tid: aud }),
+    ])
+        await get(query, other);
+    await get(query, owner, 'HEAD');
+    for (const params of [
+        query.replace(email, FORMS_EMAIL),
+        query.replace('new', 'activity'),
+        query.replace('new', 'unknown'),
+        query.replace('auto', 'manual'),
+        query.replace('launch=auto&', ''),
+        query + '&extra=value',
+        query + '&launch=auto',
+        query + '&event=applied-new',
+        'event=applied-new',
+        'event=applied-reply',
+    ])
+        await get(params);
+    const local = await serve(
+        t,
+        new SignatureStore('pilot', ':memory:'),
+        auth,
+        undefined,
+        undefined,
+        onAuto,
+    );
+    await fetch(local.base + '/signature?' + query, {
+        headers: { Authorization: 'Bearer ' + owner },
+    });
+    strictEqual(calls.length, 0);
+
+    deepStrictEqual(await (await get(query)).json(), { html: sample.newHtml });
+    const reply = await get(query.replace('new', 'reply').replace(email, email.toUpperCase()));
+    deepStrictEqual(await reply.json(), { html: sample.replyHtml });
+    deepStrictEqual(calls, [
+        [owner, oid],
+        [owner, oid],
+    ]);
+});
+
+void test('group reads only automatic self launches and never returns cloud content to the add-in', async (t) => {
+    const { tid, aud, oid, probeId, employeeId, sign, resolver } = await officeTokens();
+    const dir = mkdtempSync(join(tmpdir(), 'roaming-group-api-'));
+    mkdirSync(join(dir, 'activity'));
+    const member = 'member@hagemann.sk';
+    writeFileSync(
+        join(dir, 'roster.json'),
+        JSON.stringify({
+            groupId,
+            syncedAt: new Date().toISOString(),
+            memberCount: 2,
+            members: [
+                { oid, email: PILOT_EMAIL, name: 'Owner', inGroup: true },
+                { oid: probeId, email: FORMS_EMAIL, name: 'Forms', inGroup: false },
+                { oid: employeeId, email: member, name: 'Member', inGroup: true },
+            ],
+        }),
+    );
+    const path = join(dir, 'pilot.sqlite');
+    new SignatureStore('pilot', path).close();
+    const store = new SignatureStore('pilot', path, false, undefined, true);
+    const writer = new MailboxDirectory(dir, 'writer');
+    const calls: string[] = [];
+    const tokens: string[] = [];
+    const task = groupSync(
+        dir,
+        dir,
+        (token) => {
+            tokens.push(token);
+            return Promise.resolve('delegated');
+        },
+        (address) => {
+            calls.push(address);
+            return Promise.resolve({
+                newMessage: 'Cloud',
+                replyAndForward: '',
+                signatures: [{ name: 'Cloud', html: '<b>Private</b>', text: 'Private' }],
+            });
+        },
+    );
+    const { base } = await serve(
+        t,
+        store,
+        pilotAuthenticator(tid, aud, oid, resolver, probeId),
+        undefined,
+        writer,
+        undefined,
+        undefined,
+        task,
+    );
+    t.after(() => {
+        writer.close();
+        rmSync(dir, { recursive: true, force: true });
+    });
+    const owner = await sign({});
+    const employee = await sign({ oid: employeeId });
+    const probe = await sign({ oid: probeId });
+    const get = async (
+        token: string,
+        sender: string,
+        mode = 'activity',
+        launch = 'auto',
+        method = 'GET',
+    ) =>
+        fetch(
+            base +
+                '/signature?sender=' +
+                encodeURIComponent(sender) +
+                '&mode=' +
+                mode +
+                '&launch=' +
+                launch,
+            { method, headers: { Authorization: 'Bearer ' + token } },
+        );
+    await get('invalid', member);
+    await get(employee, member, 'activity', 'manual');
+    await get(employee, member, 'activity', 'auto&extra=1');
+    await get(employee, member, 'activity', 'auto', 'HEAD');
+    await get(employee, PILOT_EMAIL);
+    await get(owner, member);
+    await get(probe, FORMS_EMAIL, 'reply');
+    await get(await sign({ oid: aud }), member);
+    deepStrictEqual(tokens, []);
+    for (const response of [await get(employee, member), await get(owner, PILOT_EMAIL, 'new')]) {
+        strictEqual(response.status, 204);
+        strictEqual(await response.text(), '');
+    }
+    deepStrictEqual(tokens, [employee, owner]);
+    deepStrictEqual(calls, [member, PILOT_EMAIL]);
+});
+
+void test('pilot migration suppresses the local signature after authentication but preserves automatic imports', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'roaming-migration-'));
+    const path = join(dir, 'pilot.sqlite');
+    let now = new Date('2026-12-17');
+    const initial = new SignatureStore('pilot', path, true, () => now);
+    const pending = initial.change(0, {
+        action: 'import',
+        email,
+        input: { ...sample, source: 'web' },
+    });
+    initial.change(1, { action: 'verify', email, version: pending.accounts[0].versions[0].id });
+    initial.change(2, { action: 'assign', target: { email } });
+    initial.close();
+    const store = new SignatureStore('pilot', path, true, () => now, true);
+    let migrated = false;
+    const imports: string[][] = [];
+    const { base } = await serve(
+        t,
+        store,
+        (token, observe) => {
+            if (token !== 'owner') return Promise.resolve(false);
+            observe?.('verified');
+            return Promise.resolve('pilot');
+        },
+        undefined,
+        { record: () => undefined },
+        undefined,
+        undefined,
+        (token, oid, address) => {
+            imports.push([token, oid, address]);
+            return Promise.resolve();
+        },
+        () => migrated,
+    );
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const get = (mode: string, launch: string, token = 'owner') =>
+        fetch(
+            base +
+                '/signature?sender=' +
+                encodeURIComponent(email) +
+                '&mode=' +
+                mode +
+                '&launch=' +
+                launch,
+            { headers: { Authorization: 'Bearer ' + token } },
+        );
+    strictEqual((await get('new', 'manual')).status, 200);
+    migrated = true;
+    strictEqual((await get('new', 'auto', 'invalid')).status, 401);
+    strictEqual((await get('invalid', 'auto')).status, 400);
+    strictEqual((await get('new', 'manual')).status, 204);
+    strictEqual((await get('reply', 'auto')).status, 204);
+    now = new Date(PF_END);
+    strictEqual(store.signature(email, 'new'), sample.newHtml);
+    strictEqual((await get('new', 'auto')).status, 204);
+    deepStrictEqual(imports, [
+        ['owner', 'verified', email],
+        ['owner', 'verified', email],
+    ]);
+});
+
+void test('one automatic self launch can try the consent-free read, never a delegate or manual request', async (t) => {
+    const { tid, aud, oid, probeId, employeeId, sign, resolver } = await officeTokens();
+    const dir = mkdtempSync(join(tmpdir(), 'lucie-trial-'));
+    mkdirSync(join(dir, 'activity'));
+    const now = Date.now();
+    const until = now + 60_000;
+    const env = {
+        SIGNATURE_DIRECTORY: dir,
+        ADDIN_PILOT_OID: oid,
+        ADDIN_PROBE_OID: probeId,
+        ROAMING_LUCIE_OID: employeeId,
+        ROAMING_LUCIE_UNTIL: new Date(until).toISOString(),
+    };
+    const archive = lucieTrial(dir, env)!;
+    strictEqual(lucieTrial(dir, { ...env, ROAMING_LUCIE_UNTIL: '' }), undefined);
+    strictEqual(lucieTrial(dir, { ...env, ROAMING_LUCIE_OID: oid }), undefined);
+    const roster = (member = employeeId, at = now) =>
+        writeFileSync(
+            join(dir, 'roster.json'),
+            JSON.stringify({
+                groupId,
+                syncedAt: new Date(at).toISOString(),
+                memberCount: 1,
+                members: [
+                    { email: PILOT_EMAIL, oid, name: 'Pilot' },
+                    { email: FORMS_EMAIL, oid: probeId, name: 'Forms' },
+                    { email: LUCIE_EMAIL, oid: member, name: 'Trial' },
+                ],
+            }),
+        );
+    const path = join(dir, 'pilot.sqlite');
+    new SignatureStore('pilot', path).close();
+    const store = new SignatureStore('pilot', path, false, undefined, true);
+    const writer = new MailboxDirectory(dir, 'writer');
+    const auth = pilotAuthenticator(tid, aud, oid, resolver, probeId)!;
+    const attempts: string[] = [];
+    let reads = 0;
+    const trial = () =>
+        roamingSync(
+            archive,
+            (value) => {
+                attempts.push(value);
+                throw new ConsentRequired('AADSTS65001');
+            },
+            () => {
+                reads++;
+                throw new Error('must not fetch');
+            },
+            () => now,
+        );
+    const { base } = await serve(
+        t,
+        store,
+        auth,
+        undefined,
+        writer,
+        () => {
+            throw new Error('pilot');
+        },
+        trial(),
+    );
+    t.after(() => {
+        writer.close();
+        rmSync(dir, { recursive: true, force: true });
+    });
+    const token = await sign({ oid: employeeId });
+    const query = 'mode=activity&sender=' + LUCIE_EMAIL + '&launch=auto';
+    const get = async (bearer = token, q = query, method = 'GET') =>
+        fetch(base + '/signature?' + q, { method, headers: { Authorization: 'Bearer ' + bearer } });
+    roster(aud);
+    await get();
+    roster(employeeId, now - 91 * 60_000);
+    await get();
+    roster();
+    strictEqual(trialStatus(archive, until), undefined);
+    for (const other of [
+        await sign({}),
+        await sign({ oid: probeId }),
+        await sign({ oid: aud }),
+        'invalid',
+    ])
+        await get(other);
+    for (const wrong of [
+        query.replace('auto', 'manual'),
+        query.replace(LUCIE_EMAIL, PILOT_EMAIL),
+        query.replace('activity', 'new'),
+        query + '&extra=1',
+    ])
+        await get(token, wrong);
+    await get(token, query, 'HEAD');
+    deepStrictEqual(attempts, []);
+    strictEqual(trialStatus(archive, now)?.state, 'waiting');
+    const response = await get();
+    strictEqual(response.status, 204);
+    strictEqual(await response.text(), '');
+    await get();
+    await trial()(token, employeeId);
+    strictEqual(reads, 0);
+    deepStrictEqual(attempts, [token]);
+    strictEqual(trialStatus(archive, until)?.state, 'consent');
+    strictEqual(trialStatus(archive, until)?.snapshot, null);
+    roster(aud);
+    strictEqual(trialStatus(archive, now), undefined);
 });
 
 void test('signed activity launches update only the verified member and never expose a signature or administration', async (t) => {

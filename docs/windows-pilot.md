@@ -1,5 +1,64 @@
 # Interní pilot HAGEMANN
 
+## Připravené přepnutí výchozích podpisů u Lucie 17. 12. 2026
+
+V [administraci](admin.md#výchozí-podpis-lucie-do-konce-kampaně-pf-2027) je pro Lucii k dispozici volba **Nastavit PF jako výchozí**. Při nasazení jsme zkontrolovali čtyři archivované verze, shodu tří původních podpisů, obsah kopie s jedním PF a obě volby **MTZ podpis**. Potvrzovací dialog jsme otevřeli a zavřeli bez zadání požadavku.
+
+Ve 14:38 přibyla Lucie jako třetí výjimka `ExceptIfFrom` pravidla **HAGEMANN PF 2027 - temporary**. Ostatní výjimky, 42 odesílatelů, akce, priorita a čas konce se při zpětné kontrole shodovaly. Přepnutí může proběhnout nejdříve po 15:08:09 pražského času. Účinnost na doručené poště jsme netestovali. Do aktivace může pošta z této schránky odcházet bez PF.
+
+Ve 14:44 potvrdil Microsoft Graph osobní souhlas `Principal` pouze pro Lucii, aplikaci **HAGEMANN Outlook Signatures - pilot** a delegované `MailboxSettings.ReadWrite` prostředku Office 365 Exchange Online. Použili jsme stávající oprávnění správce přes Azure PowerShell. Nástroji Microsoft Graph Command Line Tools nebyl udělen nový souhlas. Po ověřené obnově je nutné osobní souhlas samostatně odebrat.
+
+Spuštění, obnovení přístupu bez otevřeného klienta, přechod přes půlnoc, ruční ukončení, restart služby a konflikt pokrývají místní testy s náhradou Microsoftu. Skutečná obnova přístupu se prověří až na začátku aktivace před zápisem. Předchozí krátká zkouška níže používala jednorázový přístup.
+
+## Zkouška roamingového podpisu u Lucie 17. 12. 2026
+
+Z [administrace](admin.md#jednorázová-zkouška-zápisu-pf-u-lucie) jsme přes přihlášení Lucie v Outlooku na webu vytvořili čtvrtý podpis **MTZ podpis PF 2027**. Před testem byl pro obě volby nastaven **MTZ podpis**. Po obnovení Edge se nová varianta objevila v nastavení. První kontrola nepovolila přepnutí výchozích voleb, protože Outlook přidal obal HTML, přeformátoval styly a změnil interní atributy. Ověřili jsme původní text, logo, odkaz a právě jedno PF. Zpětný import po odebrání dočasného oprávnění ve 14:01 potvrdil čtyři podpisy. Původní tři zůstaly beze změny.
+
+Po úpravě porovnání a obnovení dočasného osobního souhlasu jsme spustili test se stejnou kopií. Ve 14:07 služba potvrdila, že **MTZ podpis PF 2027** je výchozí pro nové zprávy i odpovědi a přeposílání. Po obnovení Edge se v nové zprávě bez příjemců automaticky zobrazil původní podpis s logem, jedním odkazem a jedním obrázkem z `https://hagemann.cz/pf/pf.gif` o rozměru 600 × 240 px pod osobním podpisem. Pod obrázkem nebyl textový odkaz. Nabídka podpisů označila novou variantu jako vybranou. Obě volby jsme potvrdili i přímo v nastavení Outlooku.
+
+Ve 14:10:03 služba potvrdila automatickou obnovu obou voleb na **MTZ podpis**. Po odebrání dočasného osobního souhlasu pro zápis se ve 14:10:33 opět podařilo běžné čtení. Všechny tři originály byly shodné se zálohou, čtvrtá kopie zůstala zachovaná. V obnoveném Edge měl nový prázdný koncept automaticky vybraný původní podpis s logem bez PF. Obě obnovené volby byly vidět v nastavení. Dříve uložený koncept z doby zkoušky si PF ponechal.
+
+Pravidla Exchange se neměnila. Zkouška nezahrnovala odeslání, doručení, mobilní aplikaci ani samostatnou odpověď na přijatou zprávu. Klientskou konfiguraci jsme v Edge pouze kontrolovali. Předčasné ukončení, částečný zápis a souběžná úprava byly testované v simulaci.
+
+## Skupinový import 17. 12. 2026
+
+Ve 13:35 pražského času se na WIN-ABRA po záloze obou služeb zapnulo [čtení pro přímé členy skupiny Podpisy HAGEMANN](admin.md#nastavení-skupinového-importu). Synchronizace potvrdila 36 přímých členů a 37 zobrazených schránek. Samostatně přiřazená schránka formulářů byla mimo skupinu. Porovnání obsahu tabulek publikovaných verzí, účtů, schválení, nastavení a přiřazení kampaně před a po nasazení potvrdilo shodu. Shodný zůstal i soubor doplňku v Outlooku. K úpravám nastavení schránek, pravidel Exchange ani oprávnění v Entra nedošlo.
+
+Ve 13:37:13 přijal server automatické hlášení z Luciina webového Outlooku v Edge. Ve 13:37:14 potvrdil nové přečtení tří podpisů bez duplicitní kopie. Původní podpis byl viditelný bez PF. Zpráva bez příjemců zůstala v Konceptech. Ve 13:39 měly dvě schránky úplnou kopii, dalších 34 čekalo na automatické spuštění a žádná nehlásila chybu. Dřívější kontakt doplňku neposkytuje přihlášení pro nový import.
+
+Na serveru proběhla kontrola integrity a samostatný test čtečky a komponent administrace. Zobrazil se přehled 36 členů, pět náhledů s obrázky a čtyři výchozí volby. Přes HTTPS se načetlo nové sestavení a anonymní požadavky na přehled i detail skončily HTTP 401. Přihlášená stránka administrace nebyla součástí tohoto testu.
+
+## Automatické čtení 17. 12. 2026
+
+V Edge na `outlook.cloud.microsoft` v již přihlášené schránce `ondrej.moravec@hagemann.cz` spustilo tlačítko **Nové** ve 12:31:14 pražského času doplněk. V editoru se původní pozdrav změnil na přání příjemného konce roku a vedle loga se objevil obrázek PF. Služba potvrdila automatické spuštění a vložení podpisu. V 12:31:15 dokončila [čtení cloudových podpisů](admin.md#cloudové-podpisy-v-outlooku) bez dalšího přihlášení či potvrzení. Uživatel této registraci dříve udělil osobní souhlas s `MailboxSettings.Read`.
+
+Archiv byl před zkouškou prázdný. Vznikla jedna kopie pro jediný účet. Kontrolní součet obou výchozích voleb a všech pěti částí se shodoval s předchozím ručním načtením. Pro nové zprávy i pro odpovědi a přeposílání byl zvolen **OM**.
+
+| Podpis | Znaků HTML | Znaků prostého textu | Znaků RTF | Vložených obrázků v náhledu |
+| --- | ---: | ---: | ---: | ---: |
+| OM | 14 184 | 194 | 100 673 | 1 |
+| PF26 | 311 275 | 205 | nedodáno | 1 |
+
+Čtečka a komponenta administrace na WIN-ABRA při samostatném testu vykreslily oba náhledy i obě volby. Na HTTPS byla ověřena nová verze webu a odmítnutí nepřihlášeného přístupu. Přihlášené zobrazení správce nebylo součástí tohoto testu. Platnost pilotního certifikátu pro delegovanou výměnu končí 17. 3. 2027 ve 12:12:58 pražského času.
+
+Přímé otevření samostatného editoru přes `outlook.office.com` při prvním pokusu ponechalo původní OM. V desktopovém Outlooku se automatické čtení při této zkoušce nepotvrdilo. Příčinu nelze z čítačů určit. Zprávy se neodesílaly, nastavení schránky, schválená verze a Exchange zůstaly beze změny. Výsledek neprokazuje funkčnost na mobilu, mimo firemní síť ani bez dřívějšího souhlasu.
+
+### Druhá schránka bez souhlasu ke čtení
+
+U `lucie.kobakova@hagemann.cz` se před zkouškou u pilotní registrace nenašel žádný osobní souhlas. Organizační souhlas zahrnoval jen `openid` a `profile`. V přihlášeném Outlooku na webu v Edge se při otevření nové zprávy načetl doplněk a v editoru byl viditelný původní podpis. V 12:54:05 pražského času zaznamenala Entra při přihlášení Office k doplňku [AADSTS9002341](https://learn.microsoft.com/en-us/entra/identity-platform/reference-error-codes). Při druhém otevření se načetlo HTML i JavaScript, ale nepřišlo ověřené automatické hlášení.
+
+Do 13:05 se čas připojení v adresáři nezměnil a v archivu nevznikl záznam o pokusu ani kopie. Tyto dvě zprávy tedy neověřily vydání delegovaného oprávnění. Stav připojení z předchozího dne k tomu nestačí.
+
+Po potvrzení přihlášení Office služba ve 13:09:16 zaznamenala ruční ověření. Ve 13:10:37 se při otevření nové zprávy bez příjemců automaticky ověřila Luciina identita a spustil se [jednorázový test](admin.md#jednorázová-zkouška-bez-osobního-souhlasu). Microsoft při žádosti o delegovaný token pro `https://outlook.office.com/MailboxSettings.Read` vrátil [AADSTS65001](https://learn.microsoft.com/en-us/entra/identity-platform/reference-error-codes). Před pokusem i po něm chyběl osobní i organizační souhlas pro toto oprávnění.
+
+Služba uložila stav **Chybí souhlas**. K dotazu na seznam podpisů, jejich obsah ani výchozí volby nedošlo. Počet uložených kopií byl nula. Původní podpis byl v editoru viditelný, zpráva zůstala v Konceptech. Jednorázový pokus byl vyčerpán a další zpráva jej nezopakuje.
+
+### Ověření organizačního souhlasu
+
+17. 12. ve 13:17 pražského času byl u pilotní aplikace rozšířen stávající organizační souhlas pro Microsoft Graph o delegované `MailboxSettings.Read`. Entra před i po opakovaném testu potvrdila, že Lucie pro tuto aplikaci nemá osobní souhlas. Její jednotné přihlášení Office už bylo potvrzené.
+
+Ve 13:19:55 při otevření nové zprávy v Edge server zaznamenal automatické spuštění. Ve 13:19:56 vznikla jedna neměnná kopie se třemi podpisy. Každý obsahoval HTML, prostý text a jeden vložený obrázek. RTF nebylo dodáno. Pro obě výchozí volby byl zvolen stejný podpis. Kontrolní součet souhlasil. Na WIN-ABRA při samostatném testu čtečky a komponenty správy vznikly tři náhledy včetně obrázků a zobrazily se obě výchozí volby. Test nezahrnoval přihlášenou stránku správce. Zpráva zůstala v Konceptech. U ostatních členů skupiny se import nezapnul.
+
 ## Stav 16. 12. 2026
 
 **Doplněk vkládá PF 2027 pouze pro `ondrej.moravec@hagemann.cz`.** Pro ostatní odesílatele zahrnuté v pravidle Exchange zůstává způsob přidávání PF beze změny. V administraci je pilotovi přiřazena ověřená verze 3 bez konfliktu. Ta je zároveň zálohou pro návrat po kampani. Místní výchozí podpis OM ani osobní kopie doplňku se neměnily. Pro další zaměstnance je schválena distribuce, synchronizace a evidence aktivací bez změny podpisů.

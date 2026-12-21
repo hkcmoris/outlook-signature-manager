@@ -5,7 +5,12 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { FORMS_EMAIL, PILOT_EMAIL } from '@outlook-signature-manager/shared';
-import { MailboxDirectory, validRoster } from '../src/signatures/directory.js';
+import {
+    currentMember,
+    groupMembers,
+    MailboxDirectory,
+    validRoster,
+} from '../src/signatures/directory.js';
 import { SignatureStore } from '../src/signatures/store.js';
 import { archiveName, importBackup, readBackups } from '../src/admin/backups.js';
 
@@ -219,6 +224,37 @@ void test('both direct assignments remain distinct when the group is empty', (t)
     deepStrictEqual(status(forms.email), { automaticAt: null, manualAt: iso(start) });
     strictEqual(dashboard().accounts.length, 2);
     strictEqual(dashboard().directory?.memberCount, 0);
+});
+
+void test('group authorization requires a fresh, complete roster with explicit membership', (t) => {
+    const { folder, file, publish, dashboard } = fixture(t);
+    publish();
+    strictEqual(dashboard().accounts.length, 3);
+    strictEqual(currentMember(folder, start, person.email, person.oid), true);
+    strictEqual(groupMembers(folder, start), undefined);
+
+    const a = { ...pilot, inGroup: true };
+    const b = { ...forms, inGroup: false };
+    const c = { ...person, inGroup: true };
+    const valid = snapshot([a, b, c]);
+    publish(valid);
+    strictEqual(dashboard().directory?.stale, false);
+    strictEqual(groupMembers(folder, start + 90 * 60_000 - 1)?.get(person.email)?.oid, person.oid);
+    strictEqual(groupMembers(folder, start + 90 * 60_000), undefined);
+    for (const invalid of [
+        { ...valid, memberCount: 1 },
+        { ...valid, memberCount: 3 },
+        { ...valid, members: [a, forms, c] },
+        { ...valid, members: [a, b, { ...c, inGroup: 'true' }] },
+        { ...valid, members: [a, { ...b, inGroup: true }, { ...c, inGroup: false }] },
+    ]) {
+        writeFileSync(file, JSON.stringify(invalid));
+        strictEqual(validRoster(invalid, start), false);
+        strictEqual(groupMembers(folder, start), undefined);
+        strictEqual(dashboard().directory?.stale, true);
+    }
+    writeFileSync(file, '{');
+    strictEqual(groupMembers(folder, start), undefined);
 });
 
 void test('stale snapshots are flagged at 90 minutes and stop recording after 24 hours', (t) => {
