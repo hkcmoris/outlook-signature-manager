@@ -46,7 +46,7 @@
         "tailwint": "1.1.16",
         "tsx": "4.23.16",
         "typescript": "6.0.3",
-        "typescript-eslint": "8.75.0"
+        "typescript-eslint": "8.76.0"
     },
     "overrides": {
         "tailwint@1.1.16": {
